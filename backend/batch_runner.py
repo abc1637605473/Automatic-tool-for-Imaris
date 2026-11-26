@@ -1,0 +1,1050 @@
+"""One field at a time: prepare, run, release, verify, checkpoint and clean scratch."""
+import copy
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+from pathlib import Path
+import core
+import resources
+from sample_registry import reporting_rows, reporting_unit
+from engine import local_env
+from engine.prepare_run import convert
+from engine.verify_run import verify
+
+
+def signature(rows,method):
+    m={k:method[k] for k in ('roles','smooth_um','automatic_threshold','background_subtraction','split_touching_objects')}
+    r=[{k:x[k] for k in ('key','path','source_sha256','roi','group','mouse_id','section_id','field_id')} for x in rows]
+    return hashlib.sha256(json.dumps({'method':m,'rows':sorted(r,key=lambda x:x['key'])},sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def _roi_content_sig(rows, method):
+    m = {k: method[k] for k in ('roles', 'smooth_um', 'automatic_threshold', 'background_subtraction', 'split_touching_objects')}
+    r = [
+        {
+            'path': str(Path(x['path']).resolve()) if x.get('path') else '',
+            'source_sha256': x['source_sha256'],
+            'candidate_id': x['candidate_id'],
+            'roi': x['roi'],
+        }
+        for x in rows
+    ]
+    return hashlib.sha256(json.dumps({'method': m, 'rows': sorted(r, key=lambda x: x['candidate_id'])}, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def _roi_skip_sig(rows, method):
+    m = {k: method[k] for k in ('roles', 'smooth_um', 'automatic_threshold', 'background_subtraction', 'split_touching_objects')}
+    r = [
+        {
+            'path': str(Path(x['path']).resolve()) if x.get('path') else '',
+            'source_sha256': x['source_sha256'],
+            'candidate_id': x['candidate_id'],
+            'roi': x['roi'],
+            'group': str(x.get('group') or '').strip(),
+            'mouse_id': str(x.get('mouse_id') or '').strip(),
+            'section_id': str(x.get('section_id') or '').strip(),
+            'field_id': str(x.get('field_id') or '').strip(),
+        }
+        for x in rows
+    ]
+    return hashlib.sha256(
+        json.dumps({'method': m, 'rows': sorted(r, key=lambda x: x['candidate_id'])}, sort_keys=True, ensure_ascii=False).encode('utf-8')
+    ).hexdigest()
+
+
+def existing_field(rows, method, allow_missing_converted=False):
+    for path, digest in {(row['path'], row['source_sha256']) for row in rows}:
+        if core.sha256(path) != digest:
+            raise ValueError('源文件内容与登记指纹不一致，请重新添加：%s' % Path(path).name)
+    target_content = _roi_content_sig(rows, method)
+    fallback = None
+    for manifest in sorted((core.DATA / 'runs').glob('*/execution_manifest.json'), reverse=True):
+        try:
+            from analysis_manager import repair_status
+            if repair_status(manifest.parent):
+                continue
+            m = json.loads(manifest.read_text(encoding='utf-8'))
+            for record_path in manifest.parent.glob('**/field_verified.json'):
+                record = json.loads(record_path.read_text(encoding='utf-8'))
+                old = [x['row'] for x in record['results']]
+                if _roi_content_sig(old, m['method']) != target_content:
+                    continue
+                if not record.get('saved_parameters_verified') or not record.get('raw_channels_unchanged'):
+                    continue
+                if not Path(record['final_ims']).exists() or core.sha256(record['final_ims']) != record.get('final_sha256'):
+                    continue
+                if any(not Path(r['converted_source']).exists() or core.sha256(r['converted_source']) != r['converted_sha256'] for r in old):
+                    if allow_missing_converted and fallback is None:
+                        cand = copy.deepcopy(record)
+                        cand['_needs_reconvert_for_verify'] = True
+                        fallback = cand
+                    continue
+                return record
+        except (OSError, ValueError, KeyError):
+            continue
+    return fallback
+
+
+def _cached_sha256(path, cache=None):
+    p = Path(path).resolve()
+    if cache is not None and p in cache:
+        return cache[p]
+    digest = core.sha256(p)
+    if cache is not None:
+        cache[p] = digest
+    return digest
+
+
+def _record_skip_conflict(issue_out, run_dir, err_msg, *, delivery_only=False, damaged_fields=None, damaged_deliveries=None):
+    if issue_out is not None and not issue_out.get('error'):
+        issue_out.update({
+            'run_dir': str(run_dir),
+            'delivery_only': bool(delivery_only),
+            'damaged_fields': list(damaged_fields or ()),
+            'damaged_deliveries': list(damaged_deliveries or ()),
+            'error': str(err_msg),
+        })
+
+
+def _run_delivery_complete(run_dir, verify_hashes=True, delivery_issue_out=None, hash_cache=None):
+    """Verify a historical run directory is genuinely published and complete (or legacy test fixture)."""
+    from analysis_manager import repair_status
+    rep = repair_status(run_dir)
+    if rep:
+        _record_skip_conflict(
+            delivery_issue_out,
+            run_dir,
+            rep.get('error') or '[E_SKIP_CONFLICT] 历史批次标记为需要修复',
+            delivery_only=bool(rep.get('delivery_only')),
+            damaged_fields=rep.get('damaged_fields'),
+            damaged_deliveries=rep.get('damaged_deliveries'),
+        )
+        return False
+    if (run_dir / 'excel_publish_pending.json').exists():
+        _record_skip_conflict(delivery_issue_out, run_dir, '[E_EXCEL_PENDING] Excel 导出尚未完成')
+        return False
+    batch_file = run_dir / 'batch_state.json'
+    fv_file = run_dir / 'final_verified.json'
+    if not batch_file.exists():
+        if fv_file.exists():
+            try:
+                fv = json.loads(fv_file.read_text(encoding='utf-8'))
+                ok = isinstance(fv, dict) and fv.get('complete') is True
+                if not ok:
+                    _record_skip_conflict(delivery_issue_out, run_dir, '[E_RECOVERY_BATCH_INCOMPLETE] 历史批次未完成核验')
+                return ok
+            except (OSError, ValueError, TypeError):
+                return False
+        return True
+    try:
+        bs = json.loads(batch_file.read_text(encoding='utf-8'))
+        fv = json.loads(fv_file.read_text(encoding='utf-8')) if fv_file.exists() else None
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(bs, dict) or bs.get('status') != 'complete':
+        _record_skip_conflict(delivery_issue_out, run_dir, '[E_RECOVERY_BATCH_INCOMPLETE] 历史批次状态未完成')
+        return False
+    if not isinstance(fv, dict) or fv.get('complete') is not True:
+        _record_skip_conflict(delivery_issue_out, run_dir, '[E_RECOVERY_BATCH_INCOMPLETE] 历史批次缺少完成核验摘要')
+        return False
+    requires_delivery = (
+        bs.get('format') == 'field_queue_v1'
+        or 'workbook' in fv
+        or 'readable_ims' in fv
+    )
+    if not requires_delivery:
+        return True
+    wb = fv.get('workbook')
+    if not wb or not Path(wb).is_file():
+        _record_skip_conflict(delivery_issue_out, run_dir, '[E_EXCEL_MISSING] 历史批次缺少已交付的 Excel 工作簿')
+        return False
+    wb_path = Path(wb)
+    report_path = wb_path.parent / 'verification_report.json'
+    run_copy = run_dir / wb_path.name
+    if not report_path.is_file() or not run_copy.is_file():
+        _record_skip_conflict(delivery_issue_out, run_dir, '[E_EXCEL_MISSING] 历史批次缺少核验报告或归档工作簿')
+        return False
+    readable = fv.get('readable_ims')
+    fields_meta = fv.get('fields') or []
+    bs_fields = bs.get('fields') or []
+    if not isinstance(readable, dict) or not isinstance(readable.get('files'), list):
+        _record_skip_conflict(delivery_issue_out, run_dir, '[E_RECOVERY_IMS_LIST] 历史批次缺少可读 IMS 交付清单')
+        return False
+    if len(readable['files']) != len(fields_meta) or any(not Path(p).is_file() for p in readable['files']):
+        _record_skip_conflict(
+            delivery_issue_out,
+            run_dir,
+            '[E_RECOVERY_IMS_LIST] 历史批次交付 IMS 文件缺失或数量不匹配',
+            delivery_only=True,
+            damaged_deliveries=[str(p) for p in readable['files'] if not Path(p).is_file()],
+        )
+        return False
+    if not verify_hashes:
+        return True
+    try:
+        import completion_recovery
+        agg = json.loads((run_dir / 'results.json').read_text(encoding='utf-8'))
+        res_map = {r['row']['key']: r for r in agg.get('results', []) if isinstance(r, dict) and r.get('row')}
+        if not completion_recovery._valid_excel_delivery(run_dir, wb_path, report_path, results=res_map):
+            _record_skip_conflict(delivery_issue_out, run_dir, '[E_EXCEL_INVALID] 历史批次 Excel 工作簿与核验记录不一致')
+            return False
+        if len(bs_fields) == len(readable['files']) and bs_fields:
+            bad_deliveries = []
+            damaged_master = []
+            for item, deliv_p in zip(bs_fields, readable['files']):
+                job_dir = run_dir / 'field_jobs' / item.get('id', '')
+                fvs = list(job_dir.glob('*/field_verified.json'))
+                if len(fvs) != 1:
+                    damaged_master.append({'id': item.get('id', ''), 'source': item.get('source', ''), 'image': item.get('image', ''), 'error': '[E_RECOVERY_NO_VERIFIED] 缺少视野核验记录'})
+                    continue
+                rec = json.loads(fvs[0].read_text(encoding='utf-8'))
+                master_p = Path(rec.get('final_ims', ''))
+                expected_sha = rec.get('final_sha256')
+                if not master_p.is_file() or not expected_sha or _cached_sha256(master_p, hash_cache) != expected_sha:
+                    damaged_master.append({'id': item.get('id', ''), 'source': item.get('source', ''), 'image': item.get('image', ''), 'error': '[E_RECOVERY_IMS_CHANGED] 主 IMS 已变化或丢失'})
+                    continue
+                if Path(deliv_p).is_symlink() or _cached_sha256(deliv_p, hash_cache) != expected_sha:
+                    bad_deliveries.append(str(deliv_p))
+            if damaged_master:
+                _record_skip_conflict(
+                    delivery_issue_out,
+                    run_dir,
+                    damaged_master[0]['error'],
+                    delivery_only=False,
+                    damaged_fields=damaged_master,
+                )
+                return False
+            if bad_deliveries:
+                _record_skip_conflict(
+                    delivery_issue_out,
+                    run_dir,
+                    '交付位置已有不同内容或已损坏的 IMS 文件，需要修复或隔离重启：%s' % bad_deliveries[0],
+                    delivery_only=True,
+                    damaged_deliveries=bad_deliveries,
+                )
+                return False
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        _record_skip_conflict(delivery_issue_out, run_dir, '[E_SKIP_CONFLICT] 历史批次交付完整性校验失败：%s' % exc)
+        return False
+    return True
+
+
+def find_completed_paths(project, verify_hashes=True, source_errors=None, conflict_issues=None):
+    """Return resolved source paths that already have a verified .ims + output data for current ROIs, method & sample identity."""
+    import sample_registry
+    method = project.get('method') or {}
+    if not method.get('confirmed'):
+        return set()
+    org_mode = (project.get('sample_config') or {}).get('organization_mode', 'hierarchy')
+    reviews = sample_registry.report(project)
+    ordered_fields = (
+        sorted(project.get('fields', []), key=lambda f: sample_registry._nat_key(f.get('name', '')))
+        if org_mode == 'filename_order'
+        else project.get('fields', [])
+    )
+    identities = {}
+    by_path = {}
+    for f_idx, f in enumerate(ordered_fields, start=1):
+        if f.get('status') != 'selected' or not reviews.get(f['id'], {}).get('eligible'):
+            continue
+        export_sample = core.resolved_export_sample(f, org_mode, f_idx, identities)
+        kept = [r for r in f.get('rois', []) if r.get('decision') == 'keep']
+        if not kept or not f.get('source_sha256'):
+            continue
+        try:
+            core.unchanged(f, full=verify_hashes)
+        except (OSError, ValueError) as exc:
+            if source_errors is None:
+                raise
+            source_errors.append({'id': f['id'], 'source': f['path'], 'error': str(exc)})
+            continue
+        fake_rows = [
+            {
+                'path': f['path'],
+                'source_sha256': f['source_sha256'],
+                'candidate_id': r['id'],
+                'roi': r['roi'],
+                **export_sample,
+            }
+            for r in kept
+        ]
+        by_path[str(Path(f['path']).resolve())] = _roi_skip_sig(fake_rows, method)
+    if not by_path:
+        return set()
+    completed = set()
+    wanted_sigs = set(by_path.values())
+    candidate_conflicts = {}
+    hash_cache = {}
+    for manifest_file in sorted((core.DATA / 'runs').glob('*/execution_manifest.json'), reverse=True):
+        if len(completed) == len(by_path) and not candidate_conflicts:
+            break
+        try:
+            run_dir = manifest_file.parent
+            m = json.loads(manifest_file.read_text(encoding='utf-8'))
+            snapshot_path = run_dir / 'project_snapshot.json'
+            saved = json.loads(snapshot_path.read_text(encoding='utf-8')) if snapshot_path.is_file() else {}
+            matching_records = []
+            for record_path in run_dir.glob('field_jobs/**/field_verified.json'):
+                record = json.loads(record_path.read_text(encoding='utf-8'))
+                if not record.get('saved_parameters_verified') or not record.get('raw_channels_unchanged'):
+                    continue
+                if not ((record_path.parent / 'results.json').is_file() or (record_path.parent.parent / 'results.json').is_file()):
+                    continue
+                final_p = Path(record.get('final_ims', ''))
+                if not final_p.is_file():
+                    continue
+                old_rows = [x['row'] for x in record.get('results', []) if x.get('row')]
+                if not old_rows:
+                    continue
+                sig = _roi_skip_sig(reporting_rows(old_rows, m, saved), m.get('method') or {})
+                if sig not in wanted_sigs:
+                    continue
+                matched_paths = [p_str for p_str, want_sig in by_path.items() if want_sig == sig]
+                if all(p_str in completed for p_str in matched_paths):
+                    continue
+                matching_records.append((record_path, record, final_p, old_rows, matched_paths))
+            if not matching_records:
+                continue
+            delivery_issue = {}
+            delivery_ok = _run_delivery_complete(
+                run_dir,
+                verify_hashes=verify_hashes,
+                delivery_issue_out=delivery_issue,
+                hash_cache=hash_cache,
+            )
+            if not delivery_ok and not verify_hashes:
+                continue
+            agg_by_key = None
+            agg_file = run_dir / 'results.json'
+            if verify_hashes and agg_file.is_file():
+                try:
+                    agg_obj = json.loads(agg_file.read_text(encoding='utf-8'))
+                    agg_by_key = {r['row']['key']: r for r in (agg_obj.get('results') or []) if isinstance(r, dict) and r.get('row')}
+                except (OSError, ValueError, TypeError, KeyError):
+                    agg_by_key = {}
+            for record_path, record, final_p, old_rows, matched_paths in matching_records:
+                field_err = None
+                if verify_hashes:
+                    if _cached_sha256(final_p, hash_cache) != record.get('final_sha256'):
+                        field_err = '[E_RECOVERY_IMS_CHANGED] 主 IMS 已变化或与指纹不一致'
+                    else:
+                        import completion_recovery
+                        child_manifest_path = record_path.parent.parent / 'execution_manifest.json'
+                        child_manifest = json.loads(child_manifest_path.read_text(encoding='utf-8')) if child_manifest_path.is_file() else m
+                        try:
+                            completion_recovery._verify_record_against_ims(final_p, record, child_manifest)
+                            for res_entry in record.get('results', []):
+                                completion_recovery._validate_result_metrics(res_entry)
+                                if agg_by_key is not None:
+                                    r_key = (res_entry.get('row') or {}).get('key')
+                                    if r_key not in agg_by_key or agg_by_key[r_key] != res_entry:
+                                        raise ValueError('[E_RECOVERY_ROI_MISMATCH] 视野核验记录与已发表统计汇总冲突')
+                        except (OSError, ValueError, TypeError, KeyError) as exc:
+                            field_err = str(exc)
+                if delivery_ok and field_err is None:
+                    for p_str in matched_paths:
+                        completed.add(p_str)
+                elif verify_hashes:
+                    err_text = field_err or delivery_issue.get('error') or '[E_SKIP_CONFLICT] 历史完成批次核验冲突'
+                    is_deliv_only = bool(field_err is None and delivery_issue.get('delivery_only'))
+                    dmg_fields = []
+                    if field_err is not None:
+                        dmg_fields = [{
+                            'id': record_path.parent.parent.name,
+                            'source': old_rows[0].get('path', ''),
+                            'image': old_rows[0].get('image', ''),
+                            'error': field_err,
+                        }]
+                    elif delivery_issue.get('damaged_fields'):
+                        dmg_fields = delivery_issue['damaged_fields']
+                    for p_str in matched_paths:
+                        if p_str not in completed and p_str not in candidate_conflicts:
+                            candidate_conflicts[p_str] = {
+                                'run_dir': str(run_dir),
+                                'run_id': run_dir.name,
+                                'path': p_str,
+                                'delivery_only': is_deliv_only,
+                                'damaged_fields': dmg_fields,
+                                'damaged_deliveries': delivery_issue.get('damaged_deliveries', []) if field_err is None else [],
+                                'error': err_text,
+                            }
+        except (OSError, ValueError, KeyError):
+            continue
+    if verify_hashes and candidate_conflicts:
+        by_run = {}
+        for p_str, info in candidate_conflicts.items():
+            if p_str in completed:
+                continue
+            if conflict_issues is not None:
+                conflict_issues.append(info)
+            by_run.setdefault(info['run_dir'], info)
+        for rdir_str, info in by_run.items():
+            rdir = Path(rdir_str)
+            if not (rdir / 'repair_state.json').exists():
+                core.atomic_json(
+                    rdir / 'repair_state.json',
+                    {
+                        'status': 'needs_repair',
+                        'error': info['error'],
+                        'damaged_fields': info['damaged_fields'],
+                        'repairable': True,
+                        'delivery_only': info['delivery_only'],
+                        'damaged_deliveries': info['damaged_deliveries'],
+                    },
+                )
+        try:
+            import analysis_manager
+            analysis_manager._invalidate_history_cache()
+        except Exception:
+            pass
+    return completed
+
+
+def prepare_batch(skip_completed=False, output_dir=None, project_snapshot=None):
+    snap = copy.deepcopy(project_snapshot) if project_snapshot is not None else core.state()
+    conflict_issues = []
+    skip_paths = (
+        find_completed_paths(snap, conflict_issues=conflict_issues)
+        if skip_completed and not output_dir
+        else None
+    )
+    if conflict_issues:
+        first = conflict_issues[0]
+        raise ValueError(
+            '[E_SKIP_CONFLICT] 历史完成批次（%s）存在核验或交付冲突，已阻止跳过并标记修复：%s'
+            % (first['run_id'], first['error'])
+        )
+    info = core.freeze(skip_paths=skip_paths, output_dir=output_dir, project_snapshot=snap)
+    folder = Path(info['path'])
+    manifest = json.loads(Path(info['manifest']).read_text(encoding='utf-8'))
+    manifest['execution_status'] = 'queued_by_field'
+    manifest['batch_format'] = 'field_queue_v1'
+    path = folder / 'execution_manifest.json'
+    core.atomic_json(path, manifest)
+    groups = {}
+    for row in manifest['approved']:
+        groups.setdefault(row['path'], []).append(row)
+    state = {
+        'format': 'field_queue_v1',
+        'status': 'queued',
+        'created_at': core.now(),
+        'project_name': manifest.get('project_name', ''),
+        'skipped_completed': manifest.get('skipped_completed', []),
+        'fields': [],
+        'policy': resources.policy(),
+    }
+    if output_dir:
+        state['output_batch'] = str(folder)
+    for source, rows in groups.items():
+        state['fields'].append({
+            'id': hashlib.sha256(source.encode()).hexdigest()[:16],
+            'source': source,
+            'image': rows[0]['image'],
+            'group': rows[0]['group'],
+            'mouse_id': rows[0]['mouse_id'],
+            'section_id': rows[0]['section_id'],
+            'field_id': rows[0]['field_id'],
+            'roi_count': len(rows),
+            'status': 'queued',
+        })
+    core.atomic_json(folder / 'batch_state.json', state)
+    if output_dir:
+        import analysis_manager
+        analysis_manager.register_custom_run(folder)
+    core.atomic_json(core.DATA / 'latest_analysis.json', {'run_dir': str(folder), 'manifest': str(path), 'status': 'queued'})
+    return str(path)
+
+
+def update(folder, state, item=None, status=None, **values):
+    if item is not None:
+        if status:
+            item['status'] = status
+        item.update(values)
+    state['updated_at'] = core.now()
+    core.atomic_json(folder / 'batch_state.json', state)
+
+
+def deferred_cleanup(folder, state):
+    for item in state['fields']:
+        job = Path(folder) / 'field_jobs' / item['id']
+        if item['status'] != 'complete' or not (job / 'released.json').exists():
+            continue
+        released = json.loads((job / 'released.json').read_text(encoding='utf-8')).get('dataset_released', False)
+        m = json.loads((job / 'execution_manifest.json').read_text(encoding='utf-8'))
+        result = resources.cleanup(
+            job,
+            m['approved'][0]['source_sha256'],
+            released,
+            state['policy']['cleanup_intermediates'],
+            batch_folder=state.get('output_batch'),
+        )
+        previous = item.setdefault('cleanup', {'removed': [], 'bytes': 0})
+        previous['removed'].extend(result['removed'])
+        previous['bytes'] += result['bytes']
+    update(folder, state)
+
+
+def _is_stop_requested(folder, stop_event=None):
+    return bool((stop_event is not None and stop_event.is_set()) or (Path(folder) / 'STOP_REQUESTED').exists())
+
+
+def _bind_job_object(proc):
+    """Attach worker subprocess to a Windows Job Object with KILL_ON_JOB_CLOSE so no orphan xt_worker survives server exit."""
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ('PerProcessUserTimeLimit', ctypes.c_int64),
+                ('PerJobUserTimeLimit', ctypes.c_int64),
+                ('LimitFlags', wintypes.DWORD),
+                ('MinimumWorkingSetSize', ctypes.c_size_t),
+                ('MaximumWorkingSetSize', ctypes.c_size_t),
+                ('ActiveProcessLimit', wintypes.DWORD),
+                ('Affinity', ctypes.c_size_t),
+                ('PriorityClass', wintypes.DWORD),
+                ('SchedulingClass', wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in ('r', 'w', 'o', 'rt', 'wt', 'ot')]
+
+        class _ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ('BasicLimitInformation', _BasicLimit),
+                ('IoInfo', _IoCounters),
+                ('ProcessMemoryLimit', ctypes.c_size_t),
+                ('JobMemoryLimit', ctypes.c_size_t),
+                ('PeakProcessMemoryUsed', ctypes.c_size_t),
+                ('PeakJobMemoryUsed', ctypes.c_size_t),
+            ]
+
+        k = ctypes.windll.kernel32
+        k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k.SetInformationJobObject.restype = wintypes.BOOL
+        k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k.AssignProcessToJobObject.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+
+        hjob = k.CreateJobObjectW(None, None)
+        if not hjob:
+            return None
+        info = _ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k.SetInformationJobObject(hjob, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k.CloseHandle(hjob)
+            return None
+        if not k.AssignProcessToJobObject(hjob, wintypes.HANDLE(int(proc._handle))):
+            k.CloseHandle(hjob)
+            return None
+        return hjob
+    except Exception:
+        return None
+
+
+def _close_job_object(hjob):
+    if hjob and os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.windll.kernel32
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.CloseHandle(hjob)
+        except Exception:
+            pass
+
+
+def _live_update(live, live_lock=None, **kw):
+    if live_lock is not None:
+        with live_lock:
+            live.update(kw)
+    else:
+        live.update(kw)
+
+
+def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None):
+    cfg = local_env.load_config(persist=True)
+    job = Path(manifest).parent
+    env = os.environ.copy()
+    env.update(TEMP=cfg['temp'], TMP=cfg['temp'], PYTHONDONTWRITEBYTECODE='1', MOAB2_DATA_DIR=str(core.DATA))
+    if Path(parent, 'batch_state.json').is_file() and state.get('output_batch'):
+        env['MOAB2_RUN_OUTPUT'] = str(parent)
+    hjob = None
+    with (job / 'worker.log').open('a', encoding='utf-8') as log:
+        proc = subprocess.Popen(
+            [cfg['python37'], '-B', '-X', 'utf8', str(core.ROOT / 'engine/xt_worker.py'), mode, '--manifest', str(manifest), '--app-id', '0'],
+            cwd=core.ROOT,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        hjob = _bind_job_object(proc)
+        try:
+            sampled = 0
+            stop_time = None
+            started = time.monotonic()
+            while proc.poll() is None:
+                if _is_stop_requested(parent, stop_event):
+                    (parent / 'STOP_REQUESTED').touch()
+                    (job / 'STOP_REQUESTED').touch()
+                    stop_time = stop_time or time.monotonic()
+                if time.monotonic() - sampled >= 5:
+                    snap = resources.sample(full=True)
+                    resources.append_log(parent, snap)
+                    state['resources'] = snap
+                    _live_update(live, live_lock, resources=snap)
+                    problems = resources.violations(snap, state['policy'])
+                    if problems and mode in ('run', 'prepare', 'unify-preflight'):
+                        state['resource_stop_reason'] = problems
+                        (parent / 'STOP_REQUESTED').touch()
+                        (job / 'STOP_REQUESTED').touch()
+                        stop_time = stop_time or time.monotonic()
+                    update(parent, state)
+                    sampled = time.monotonic()
+                if time.monotonic() - started > 7200 or (stop_time and time.monotonic() - stop_time > 90):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    raise RuntimeError('[E_WORKER_TIMEOUT] 工作进程未在限定时间内退出，已保留已核验视野与当前日志')
+                time.sleep(0.25)
+        finally:
+            _close_job_object(hjob)
+    if proc.returncode:
+        raise RuntimeError('[E_WORKER_EXIT] Imaris 当前视野执行停止，详见 ' + str(job / 'worker.log'))
+
+
+def export_readable_ims(folder, state, expected_files=None, replace_field_ids=None, quarantine_conflicts=False):
+    """Link/copy each field's final verified .ims under outputs/<project>_<run>/Imaris结果文件/<原文件名>.ims."""
+    from excel_delivery import output_dir_for_run
+    out_dir = output_dir_for_run(folder)
+    is_routed = bool(state.get('output_batch')) or out_dir.name == 'delivery'
+    if not is_routed and core.ROOT != Path(__file__).resolve().parent and not Path(folder).resolve().is_relative_to((Path(__file__).resolve().parent / 'tests' / 'artifacts').resolve()):
+        out_dir = core.ROOT / 'outputs' / out_dir.name
+    out_dir = out_dir / 'Imaris结果文件'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    used = set()
+    exported = []
+    existing_links = []
+    quarantined = []
+    replace_set = set(replace_field_ids or ())
+    for item in state.get('fields', []):
+        job = Path(folder) / 'field_jobs' / item['id']
+        vfile = job / 'final_verified.json'
+        if not vfile.is_file():
+            raise ValueError('缺少视野 %s 的 IMS 核验摘要' % item['id'])
+        try:
+            final_src = Path(json.loads(vfile.read_text(encoding='utf-8'))['fields'][0]['final_ims'])
+            records = [json.loads(p.read_text(encoding='utf-8')) for p in job.glob('*/field_verified.json')]
+            matches = [r for r in records if Path(r['final_ims']).resolve() == final_src.resolve()
+                       and r.get('saved_parameters_verified') is True
+                       and r.get('raw_channels_unchanged') is True]
+            if len(matches) != 1 or not matches[0].get('final_sha256'):
+                raise ValueError('缺少唯一的 IMS 核验指纹')
+            expected_hash = matches[0]['final_sha256']
+            if core.sha256(final_src) != expected_hash:
+                raise ValueError('已核验的 IMS 文件已变化')
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise ValueError('无法交付视野 %s 的 IMS：%s' % (item['id'], exc)) from exc
+        base_stem = Path(item.get('image') or final_src.stem).stem
+        cand_name = base_stem + '.ims'
+        idx = 2
+        while cand_name.casefold() in used:
+            cand_name = '%s__%d.ims' % (base_stem, idx)
+            idx += 1
+        used.add(cand_name.casefold())
+        dst = out_dir / cand_name
+        if expected_files is not None and dst.absolute() not in expected_files:
+            raise ValueError('IMS 交付位置与已核验的交付记录不一致')
+        need_write = False
+        if dst.exists() or dst.is_symlink():
+            if not dst.is_file() or dst.is_symlink() or core.sha256(dst) != expected_hash:
+                if item['id'] in replace_set and dst.is_file() and not dst.is_symlink():
+                    need_write = True
+                elif quarantine_conflicts and dst.is_file() and not dst.is_symlink():
+                    backup = dst.with_name('%s.conflict.%s_%s.ims' % (dst.stem, time.strftime('%Y%m%d_%H%M%S'), uuid.uuid4().hex[:6]))
+                    os.replace(dst, backup)
+                    quarantined.append(str(backup))
+                    need_write = True
+                else:
+                    raise ValueError('交付位置已有不同内容的文件，已保留：%s' % dst)
+            elif dst.samefile(final_src):
+                existing_links.append(str(dst))
+        else:
+            need_write = True
+        if need_write:
+            with tempfile.NamedTemporaryFile(dir=out_dir, prefix='.ims-', suffix='.tmp',
+                                             delete=False) as staging:
+                temp = Path(staging.name)
+            try:
+                shutil.copy2(final_src, temp)
+                if core.sha256(temp) != expected_hash:
+                    raise ValueError('IMS 副本核验失败：%s' % dst)
+                if item['id'] in replace_set and dst.exists():
+                    os.replace(temp, dst)
+                else:
+                    # On Windows rename fails if another writer already published this name.
+                    temp.rename(dst)
+            finally:
+                temp.unlink(missing_ok=True)
+        exported.append(str(dst))
+    if expected_files is not None and {Path(p).absolute() for p in exported} != expected_files:
+        raise ValueError('IMS 交付清单未覆盖全部已记录的文件')
+    result = {'directory': str(out_dir), 'count': len(exported), 'files': exported}
+    if existing_links:
+        result['existing_linked_files'] = existing_links
+    if quarantined:
+        result['quarantined_conflicts'] = quarantined
+    return result
+
+
+def set_keep_awake(enable: bool) -> bool:
+    """Prevent Windows from sleeping or turning off the display during unattended Imaris batch runs."""
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        import logging
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        ES_DISPLAY_REQUIRED = 0x00000002
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if enable else ES_CONTINUOUS
+        prev = ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        if not prev:
+            logging.warning('SetThreadExecutionState(%s) returned 0', hex(flags))
+            return False
+        return True
+    except Exception as exc:
+        import logging
+        logging.warning('SetThreadExecutionState failed: %s', exc)
+        return False
+
+
+_set_keep_awake = set_keep_awake
+
+
+def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None, continue_on_error=False, max_field_retries=1, retry_delay_sec=3.0, live_lock=None):
+    path = Path(manifest_path).resolve()
+    folder = path.parent
+    manifest = json.loads(path.read_text(encoding='utf-8'))
+    state = json.loads((folder / 'batch_state.json').read_text(encoding='utf-8'))
+    snapshot = json.loads((folder / 'project_snapshot.json').read_text(encoding='utf-8'))
+    source_map = {f['path']: f for f in snapshot['fields']}
+    keep_awake_ok = set_keep_awake(True)
+    state['status'] = 'running'
+    state['keep_awake_active'] = keep_awake_ok
+    state.pop('resource_stop_reason', None)
+    state.pop('error', None)
+    update(folder, state)
+    failed_items = []
+    if 'pending_repair_fields' in state:
+        pending_repairs = set(state.get('pending_repair_fields') or ())
+    else:
+        pending_repairs = set(state.get('repaired_fields') or ())
+    replace_deliveries = set(state.get('replace_delivery_fields') or state.get('repaired_fields') or ())
+    try:
+        for item in state['fields']:
+            if _is_stop_requested(folder, stop_event):
+                raise InterruptedError('已请求安全停止')
+            snap = resources.sample(full=True)
+            state['resources'] = snap
+            resources.append_log(folder, snap)
+            problems = resources.violations(snap, state['policy'])
+            if problems:
+                state['resource_stop_reason'] = problems
+                raise RuntimeError('；'.join(problems))
+            rows = [r for r in manifest['approved'] if r['path'] == item['source']]
+            job = folder / 'field_jobs' / item['id']
+            job.mkdir(parents=True, exist_ok=True)
+            child = job / 'execution_manifest.json'
+            _live_update(live, live_lock, stage='处理 ' + item['image'], active_field=item['id'])
+            expected_src_sha = rows[0].get('source_sha256')
+            if expected_src_sha:
+                src_path = Path(item['source'])
+                if not src_path.is_file() or core.sha256(src_path) != expected_src_sha:
+                    raise ValueError('[E_SOURCE_CHANGED] 源文件内容与冻结指纹不一致，已阻止继续执行：%s' % item['image'])
+            if item['status'] == 'complete' and child.exists() and item['id'] not in pending_repairs:
+                child_obj = json.loads(child.read_text(encoding='utf-8'))
+                has_conv = all(r.get('converted_source') and Path(r['converted_source']).is_file() for r in child_obj.get('approved', []))
+                if has_conv:
+                    verify(child, update_latest=False)
+                else:
+                    import completion_recovery
+                    completion_recovery.verify_single_field_job(job, child)
+                update(folder, state, item, reused=True)
+                deferred_cleanup(folder, state)
+                continue
+            if child.exists() and item['status'] != 'complete':
+                try:
+                    c_obj = json.loads(child.read_text(encoding='utf-8'))
+                    c_rows = c_obj.get('approved') or []
+                    valid_child = (
+                        len(c_rows) == len(rows)
+                        and all(r.get('source_sha256') == expected_src_sha for r in c_rows)
+                        and all(
+                            r.get('converted_source')
+                            and Path(r['converted_source']).is_file()
+                            and core.sha256(r['converted_source']) == r.get('converted_sha256')
+                            for r in c_rows
+                        )
+                    )
+                except (OSError, ValueError, TypeError):
+                    valid_child = False
+                if not valid_child:
+                    child.unlink(missing_ok=True)
+            update(folder, state, item, 'preparing', error=None)
+            cached = (
+                None
+                if (manifest.get('output_batch') or item['id'] in pending_repairs)
+                else existing_field(rows, manifest['method'], allow_missing_converted=True)
+            )
+            if not child.exists():
+                try:
+                    m = copy.deepcopy(manifest)
+                    m['approved'] = copy.deepcopy(rows)
+                    m['summary'] = {'roi_count': len(rows), 'field_count': 1, 'pending_rois': 0, 'unreviewed_fields': 0}
+                    reconvert_cached = bool(cached and cached.get('_needs_reconvert_for_verify'))
+                    if cached and not reconvert_cached:
+                        native_by_key = {r['row']['key']: r['row'] for r in cached['results']}
+                        native_by_cid = {r['row'].get('candidate_id'): r['row'] for r in cached['results'] if r['row'].get('candidate_id')}
+                        for row in m['approved']:
+                            old = native_by_key.get(row['key']) or native_by_cid[row['candidate_id']]
+                            for k in ('native_roi', 'native_mapping_status', 'converted_source', 'native_metadata', 'converted_sha256'):
+                                row[k] = old[k]
+                    else:
+                        if manifest.get('output_batch'):
+                            c = convert(source_map[item['source']], force_native=True, batch_folder=folder)
+                        else:
+                            c = convert(source_map[item['source']])
+                        for row in m['approved']:
+                            row.update(
+                                native_roi=core.native_roi(row['roi'], row['size_xyz'], c['z_order']),
+                                native_mapping_status=c['z_order'],
+                                converted_source=c['converted'],
+                                native_metadata=c['native_metadata'],
+                                converted_sha256=c['converted_sha256'],
+                            )
+                        if reconvert_cached:
+                            old_by_cid = {r['row'].get('candidate_id'): r['row'] for r in cached['results'] if r.get('row')}
+                            old_by_key = {r['row']['key']: r['row'] for r in cached['results'] if r.get('row')}
+                            compatible = all(
+                                (old_by_key.get(row['key']) or old_by_cid.get(row['candidate_id'], {})).get('native_mapping_status') == row['native_mapping_status']
+                                and (old_by_key.get(row['key']) or old_by_cid.get(row['candidate_id'], {})).get('native_roi') == row['native_roi']
+                                for row in m['approved']
+                            )
+                            if not compatible:
+                                cached = None
+                    for row in m['approved']:
+                        row['native_metadata'].setdefault('source_dataset_id', row['native_metadata']['id'])
+                        row['native_metadata']['id'] = 'field'
+                    core.atomic_json(child, m)
+                except Exception as prep_exc:
+                    if isinstance(prep_exc, InterruptedError) or _is_stop_requested(folder, stop_event) or state.get('resource_stop_reason'):
+                        raise
+                    if continue_on_error:
+                        update(folder, state, item, 'failed', error=str(prep_exc))
+                        failed_items.append(item)
+                        continue
+                    raise
+            if cached:
+                cached.pop('_needs_reconvert_for_verify', None)
+                m = json.loads(child.read_text(encoding='utf-8'))
+                record = copy.deepcopy(cached)
+                record['manifest_sha256'] = core.sha256(child)
+                by_key = {r['key']: r for r in m['approved']}
+                by_cid = {r['candidate_id']: r for r in m['approved']}
+                for r in record['results']:
+                    old_r = r['row']
+                    r['row'] = by_key.get(old_r.get('key')) or by_cid[old_r['candidate_id']]
+                dest = job / m['approved'][0]['native_metadata']['id']
+                dest.mkdir(exist_ok=True)
+                core.atomic_json(dest / 'field_pending_verification.json', record)
+                update(folder, state, item, 'verifying', reused=True)
+                verify(child, update_latest=False)
+                released = False
+            else:
+                released = False
+                total_attempts = max(1, int(max_field_retries) + 1)
+                field_succeeded = False
+                for attempt in range(1, total_attempts + 1):
+                    stop = job / 'STOP_REQUESTED'
+                    if stop.exists():
+                        stop.unlink()
+                    try:
+                        update(folder, state, item, 'running', reused=False, attempt=attempt)
+                        ensure_session(child)
+                        w_kw = {'stop_event': stop_event}
+                        if live_lock is not None:
+                            w_kw['live_lock'] = live_lock
+                        worker('run', child, folder, state, live, **w_kw)
+                        update(folder, state, item, 'releasing')
+                        worker('release', child, folder, state, live, **w_kw)
+                        released = True
+                        update(folder, state, item, 'verifying')
+                        verify(child, update_latest=False)
+                        field_succeeded = True
+                        break
+                    except Exception as field_exc:
+                        if isinstance(field_exc, InterruptedError) or _is_stop_requested(folder, stop_event) or state.get('resource_stop_reason'):
+                            raise
+                        if attempt < total_attempts:
+                            item['retry_count'] = attempt
+                            item['last_retry_error'] = str(field_exc)
+                            _live_update(
+                                live,
+                                live_lock,
+                                stage='视野 %s 执行异常，即将自动重启 Imaris 会话重试 (%d/%d)...' % (
+                                    item['image'],
+                                    attempt + 1,
+                                    total_attempts,
+                                ),
+                            )
+                            update(folder, state, item, 'retrying', error=str(field_exc))
+                            wait_end = time.monotonic() + max(0.0, float(retry_delay_sec))
+                            while time.monotonic() < wait_end:
+                                if _is_stop_requested(folder, stop_event):
+                                    raise InterruptedError('已请求安全停止')
+                                time.sleep(min(0.25, max(0.0, wait_end - time.monotonic())))
+                            continue
+                        if continue_on_error:
+                            update(folder, state, item, 'failed', error=str(field_exc))
+                            failed_items.append(item)
+                            break
+                        raise
+                if not field_succeeded:
+                    continue
+            cleanup = resources.cleanup(
+                job,
+                rows[0]['source_sha256'],
+                released,
+                state['policy']['cleanup_intermediates'],
+                batch_folder=state.get('output_batch'),
+            )
+            pending_repairs.discard(item['id'])
+            if 'pending_repair_fields' in state or 'repaired_fields' in state:
+                state['pending_repair_fields'] = sorted(pending_repairs)
+                state['repaired_fields'] = sorted(pending_repairs)
+            update(folder, state, item, 'complete', cleanup=cleanup, verified_at=core.now(), manifest=str(child), error=None)
+            deferred_cleanup(folder, state)
+
+        if failed_items:
+            ok_count = sum(1 for it in state['fields'] if it.get('status') == 'complete')
+            err_msg = '%d 个视野执行失败（其余 %d 个已完成并保留检查点，点击“继续”将自动仅重跑失败视野）' % (len(failed_items), ok_count)
+            state['status'] = 'partial_failed'
+            state['keep_awake_active'] = False
+            state['error'] = err_msg
+            update(folder, state)
+            core.atomic_json(
+                core.DATA / 'latest_analysis.json',
+                {'run_dir': str(folder), 'manifest': str(path), 'status': 'partial_failed', 'error': err_msg},
+            )
+            return {
+                'complete': False,
+                'partial_failed': True,
+                'completed_count': ok_count,
+                'failed_fields': [it['id'] for it in failed_items],
+                'error': err_msg,
+            }
+
+        verification = combine(path, state)
+        state['status'] = 'exporting'
+        update(folder, state)
+        if export_excel:
+            from excel_delivery import export_workbook
+            workbook = export_workbook(folder)
+            verification['workbook'] = str(workbook)
+            verification['readable_ims'] = export_readable_ims(folder, state, replace_field_ids=replace_deliveries or None)
+            core.atomic_json(folder / 'final_verified.json', verification)
+        state['status'] = 'complete'
+        state['keep_awake_active'] = False
+        state.pop('pending_repair_fields', None)
+        state.pop('replace_delivery_fields', None)
+        state.pop('repaired_fields', None)
+        state.pop('error', None)
+        (folder / 'repair_state.json').unlink(missing_ok=True)
+        update(folder, state)
+        core.atomic_json(
+            core.DATA / 'latest_analysis.json',
+            {'run_dir': str(folder), 'manifest': str(path), 'status': 'complete', 'verification': verification},
+        )
+        return verification
+    except Exception as exc:
+        stopped = _is_stop_requested(folder, stop_event)
+        for item in state['fields']:
+            if item['status'] in ('preparing', 'running', 'retrying', 'releasing', 'verifying'):
+                item.update(status='stopped' if stopped else 'failed', error=str(exc))
+        state['status'] = 'stopped' if stopped else 'failed'
+        state['keep_awake_active'] = False
+        state['error'] = str(exc)
+        update(folder, state)
+        core.atomic_json(
+            core.DATA / 'latest_analysis.json',
+            {'run_dir': str(folder), 'manifest': str(path), 'status': state['status'], 'error': str(exc)},
+        )
+        raise
+    finally:
+        _set_keep_awake(False)
+
+
+def combine(path, state):
+    path = Path(path)
+    folder = path.parent
+    m = json.loads(path.read_text(encoding='utf-8'))
+    results = []
+    fields = []
+    for item in state['fields']:
+        if item['status'] != 'complete':
+            raise ValueError('仍有未完成视野')
+        job = folder / 'field_jobs' / item['id']
+        p = json.loads((job / 'results.json').read_text(encoding='utf-8'))
+        v = json.loads((job / 'final_verified.json').read_text(encoding='utf-8'))
+        if not v['complete']:
+            raise ValueError('视野未通过核验')
+        results.extend(p['results'])
+        fields.extend(v['fields'])
+    expected = {r['key'] for r in m['approved']}
+    actual = [r['row']['key'] for r in results]
+    if len(actual) != len(set(actual)) or set(actual) != expected:
+        raise ValueError('ROI 覆盖不完整或重复')
+    core.atomic_json(folder / 'results.json', {'method': m['method'], 'results': results})
+
+    from completion_recovery import _write_summary_csvs
+    snapshot_path = folder / 'project_snapshot.json'
+    saved = json.loads(snapshot_path.read_text(encoding='utf-8')) if snapshot_path.is_file() else {}
+    report_rows = reporting_rows([r['row'] for r in results], m, saved)
+    statistical_unit = reporting_unit(report_rows)
+    _write_summary_csvs(folder, results, force_create=True, report_rows=report_rows)
+
+    v = {
+        'complete': True,
+        'roi_count': len(results),
+        'field_count': len(state['fields']),
+        'pending_rois_not_submitted': m['summary']['pending_rois'],
+        'global_z': m.get('z_policy'),
+        'original_channels_unchanged': True,
+        'saved_roi_channels_threshold_smoothing_verified': True,
+        'native_volume_units_and_counts_verified': True,
+        'fields': fields,
+        'manifest_sha256': core.sha256(path),
+        'statistical_unit': statistical_unit,
+        'interpretation': m['method']['interpretation'],
+        'batch_format': 'field_queue_v1',
+    }
+    core.atomic_json(folder / 'final_verified.json', v)
+    return v

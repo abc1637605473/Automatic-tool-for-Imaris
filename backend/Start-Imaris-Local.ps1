@@ -1,0 +1,110 @@
+﻿[CmdletBinding()]
+param([switch]$ConfigureOnly, [switch]$NewInstance)
+$ErrorActionPreference = 'Stop'
+try { Get-ChildItem -LiteralPath $PSScriptRoot -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.ps1', '.cmd') } | Unblock-File -ErrorAction SilentlyContinue } catch { }
+$imarisWorkspace = $PSScriptRoot
+$pyModern = Join-Path $imarisWorkspace 'runtime\python313\python.exe'
+if (-not (Test-Path -LiteralPath $pyModern)) {
+    try { $pyModern = ([string](& py -3.13 -c 'import sys; print(sys.executable)' 2>$null)).Trim() } catch { $pyModern = '' }
+}
+if (-not $pyModern -or -not (Test-Path -LiteralPath $pyModern)) {
+    throw '未找到内置便携 Python 3.13（runtime\python313\python.exe），且系统 py -3.13 不可用；请重新解压完整便携包或安装 Python 3.13。'
+}
+$null = & $pyModern -B -X utf8 (Join-Path $imarisWorkspace 'engine\local_env.py')
+$imarisLocal = Get-Content -LiteralPath (Join-Path $imarisWorkspace 'workspace_config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if (-not $imarisLocal.imaris_install -or -not (Test-Path -LiteralPath (Join-Path $imarisLocal.imaris_install 'Imaris.exe'))) {
+    throw '[E_IMARIS_PATH] 未找到有效的 Imaris 10.1 安装目录，请先在统计页面的环境与校准面板中选择 Imaris 安装路径。'
+}
+function Get-ImarisNativePath([string]$Path) {
+    if ($imarisLocal.native_drive -and (Test-Path -LiteralPath ($imarisLocal.native_drive + '\'))) {
+        $imarisFull = [IO.Path]::GetFullPath($Path)
+        if (($imarisFull -ne $imarisWorkspace) -and (-not $imarisFull.StartsWith($imarisWorkspace + '\', [StringComparison]::OrdinalIgnoreCase))) { throw '[E_IMARIS_PATH_OOB] 缓存路径超出当前工具目录范围。' }
+        return $imarisLocal.native_drive + '\' + $imarisFull.Substring($imarisWorkspace.Length).TrimStart('\')
+    }
+    return $Path
+}
+if ((Get-Process -Name Imaris -ErrorAction SilentlyContinue) -and -not $NewInstance) {
+    throw '[E_IMARIS_RUNNING] 请先正常关闭已打开的 Imaris 主程序，再应用项目缓存配置（工具不会强制结束现有 Imaris 会话）。'
+}
+$imarisSettings = @(
+    @{ Key = 'HKCU:\Software\Bitplane\Imaris x64 10.1\DataBlockCaching'; Name = 'FilePath'; Value = (Get-ImarisNativePath $imarisLocal.imaris_data_cache) },
+    @{ Key = 'HKCU:\Software\Bitplane\Imaris x64 10.1\Files'; Name = 'TemporaryPath'; Value = (Get-ImarisNativePath $imarisLocal.temp) },
+    @{ Key = 'HKCU:\Software\Bitplane\Imaris x64 10.1\DataManagementSystem'; Name = 'CacheLocation'; Value = (Get-ImarisNativePath $imarisLocal.imaris_arena_cache) }
+)
+$imarisBackup = Join-Path $imarisWorkspace 'runtime\registry_backup\imaris_registry_before.json'
+$legacyBackup = Join-Path $imarisWorkspace 'logs\imaris_registry_before.json'
+if ((-not (Test-Path -LiteralPath $imarisBackup)) -and (Test-Path -LiteralPath $legacyBackup)) {
+    New-Item -ItemType Directory -Path (Split-Path -Path $imarisBackup -Parent) -Force | Out-Null
+    Copy-Item -LiteralPath $legacyBackup -Destination $imarisBackup -Force
+}
+if (-not (Test-Path -LiteralPath $imarisBackup)) {
+    $toolControlledValues = @($imarisSettings | ForEach-Object { [string]$_.Value })
+    $imarisPrevious = foreach ($imarisSetting in $imarisSettings) {
+        if (Test-Path -LiteralPath $imarisSetting.Key) {
+            $imarisKey = Get-Item -LiteralPath $imarisSetting.Key
+            $val = $imarisKey.GetValue($imarisSetting.Name, $null)
+            $kind = if ($null -ne $val) { $imarisKey.GetValueKind($imarisSetting.Name).ToString() } else { 'Missing' }
+        } else {
+            $val = $null
+            $kind = 'KeyMissing'
+        }
+        [pscustomobject]@{
+            Key = $imarisSetting.Key
+            Name = $imarisSetting.Name
+            Value = $val
+            Kind = $kind
+        }
+    }
+    $alreadyControlled = $false
+    foreach ($p in $imarisPrevious) {
+        if ($p.Value -and ($toolControlledValues -contains [string]$p.Value -or ([string]$p.Value).StartsWith($imarisWorkspace, [StringComparison]::OrdinalIgnoreCase))) {
+            $alreadyControlled = $true
+        }
+    }
+    if (-not $alreadyControlled) {
+        New-Item -ItemType Directory -Path (Split-Path -Path $imarisBackup -Parent) -Force | Out-Null
+        $imarisPrevious | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $imarisBackup -Encoding UTF8
+    }
+}
+foreach ($imarisFolder in @($imarisLocal.temp, $imarisLocal.pip_cache, $imarisLocal.results,
+                           $imarisLocal.imaris_data_cache, $imarisLocal.imaris_arena_cache)) {
+    $imarisAbsolute = [IO.Path]::GetFullPath($imarisFolder)
+    if (-not $imarisAbsolute.StartsWith($imarisWorkspace + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "[E_WORKSPACE_OOB] 项目缓存路径超出当前工具目录范围：$imarisAbsolute"
+    }
+    New-Item -ItemType Directory -Path $imarisAbsolute -Force | Out-Null
+}
+foreach ($imarisSetting in $imarisSettings) {
+    if (-not (Test-Path -LiteralPath $imarisSetting.Key)) {
+        New-Item -Path $imarisSetting.Key -Force | Out-Null
+    }
+    Set-ItemProperty -LiteralPath $imarisSetting.Key -Name $imarisSetting.Name -Value $imarisSetting.Value
+    if ((Get-ItemPropertyValue -LiteralPath $imarisSetting.Key -Name $imarisSetting.Name) -ne $imarisSetting.Value) {
+        throw "[E_IMARIS_REG] Imaris 注册表配置未能持久写入：$($imarisSetting.Name)"
+    }
+}
+if ($ConfigureOnly) { return }
+$imarisOldEnvironment = @{}
+foreach ($imarisVariable in @('TEMP', 'TMP', 'PIP_CACHE_DIR', 'PATH')) {
+    $imarisOldEnvironment[$imarisVariable] = [Environment]::GetEnvironmentVariable($imarisVariable, 'Process')
+}
+try {
+    $env:TEMP = Get-ImarisNativePath $imarisLocal.temp
+    $env:TMP = $env:TEMP
+    $env:PIP_CACHE_DIR = $imarisLocal.pip_cache
+    $env:PATH = $imarisLocal.imaris_install + ';' + $env:PATH
+    if (-not (Get-Process -Name ImarisServerIce -ErrorAction SilentlyContinue)) {
+        $iceExe = Join-Path $imarisLocal.imaris_install 'ImarisServerIce.exe'
+        if (Test-Path -LiteralPath $iceExe) {
+            Start-Process -FilePath $iceExe -ArgumentList '"default -p 4029"' -WorkingDirectory $imarisWorkspace -WindowStyle Hidden | Out-Null
+        }
+    }
+    $imarisExe = Join-Path $imarisLocal.imaris_install 'Imaris.exe'
+    $imarisProcess = Start-Process -FilePath $imarisExe -WorkingDirectory $imarisWorkspace -WindowStyle Normal -PassThru
+    [pscustomobject]@{ ProcessId = $imarisProcess.Id; Workspace = $imarisWorkspace; Temp = $env:TEMP; DataCache = $imarisLocal.imaris_data_cache; ImarisInstall = $imarisLocal.imaris_install }
+}
+finally {
+    foreach ($imarisVariable in $imarisOldEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($imarisVariable, $imarisOldEnvironment[$imarisVariable], 'Process')
+    }
+}

@@ -1,0 +1,41 @@
+# Python & cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Node & frontend build
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Runtime state, local config & research data (never commit)
+**/workspace_config.json
+**/data/
+**/inputs/
+**/outputs/
+**/results/
+**/work/
+**/logs/
+**/backups/
+**/runtime/
+**/tests/artifacts/
+
+# Large microscopy & deliverable files
+*.ims
+*.oib
+*.oif
+*.nd2
+*.tif
+*.tiff
+*.xlsx
+*.zip
+
+# Internal audit notes & editor files
+**/验收记录_*.md
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db

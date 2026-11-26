@@ -1,0 +1,258 @@
+"""Monitor disk, cache and physical memory. Never delete files used by any process."""
+import ctypes
+import json
+import os
+import shutil
+from ctypes import wintypes
+from pathlib import Path
+
+import core
+
+GB = 1024 ** 3
+DEFAULTS = {
+    'min_system_free_gb': 3.0,
+    'min_output_free_gb': 5.0,
+    'min_available_ram_gb': 1.0,
+    'max_cache_gb': 20.0,
+    'max_imaris_ram_gb': 10.0,
+    'cleanup_intermediates': True,
+}
+LOW_RAM_DEFAULTS = {
+    'min_system_free_gb': 2.0,
+    'min_output_free_gb': 3.0,
+    'min_available_ram_gb': 0.2,
+    'max_cache_gb': 10.0,
+    'max_imaris_ram_gb': 6.0,
+    'cleanup_intermediates': True,
+}
+
+
+class MEMORY(ctypes.Structure):
+    _fields_ = [('length', wintypes.DWORD), ('load', wintypes.DWORD)] + [
+        (n, ctypes.c_ulonglong)
+        for n in (
+            'total',
+            'available',
+            'page_total',
+            'page_available',
+            'virtual_total',
+            'virtual_available',
+            'extended',
+        )
+    ]
+
+
+class COUNTERS(ctypes.Structure):
+    _fields_ = [('cb', wintypes.DWORD), ('faults', wintypes.DWORD)] + [
+        (n, ctypes.c_size_t)
+        for n in (
+            'peak_working',
+            'working',
+            'peak_paged',
+            'paged',
+            'peak_nonpaged',
+            'nonpaged',
+            'pagefile',
+            'peak_pagefile',
+        )
+    ]
+
+
+def _total_ram_gb():
+    try:
+        m = MEMORY()
+        m.length = ctypes.sizeof(m)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return m.total / GB
+    except Exception:
+        return 16.0
+
+
+def default_policy():
+    return dict(LOW_RAM_DEFAULTS if _total_ram_gb() <= 10.5 else DEFAULTS)
+
+
+def policy():
+    p = core.DATA / 'resource_policy.json'
+    base = default_policy()
+    saved = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
+    return {**base, **saved}
+
+
+def save_policy(values):
+    p = {**policy(), **values}
+    for k in DEFAULTS:
+        if k == 'cleanup_intermediates':
+            continue
+        if type(p[k]) not in (float, int) or not 0.1 <= p[k] <= 100000:
+            raise ValueError('[E_RESOURCE_LIMIT] 资源限额必须为有效正数：' + k)
+    core.atomic_json(core.DATA / 'resource_policy.json', p)
+    return p
+
+
+def working_set(pid):
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k.OpenProcess(0x410, False, pid)
+    if not h:
+        return 0
+    try:
+        c = COUNTERS()
+        c.cb = ctypes.sizeof(c)
+        fn = ctypes.windll.psapi.GetProcessMemoryInfo
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(COUNTERS), wintypes.DWORD]
+        return c.working if fn(h, ctypes.byref(c), c.cb) else 0
+    finally:
+        k.CloseHandle(h)
+
+
+def size_tree(path):
+    total = 0
+    for folder, dirs, files in os.walk(path, followlinks=False):
+        dirs[:] = [d for d in dirs if not Path(folder, d).is_symlink()]
+        for name in files:
+            try:
+                total += Path(folder, name).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _system_drive_root():
+    return os.environ.get('SystemDrive', 'C:').rstrip('\\/') + '\\'
+
+
+def sample(full=False):
+    m = MEMORY()
+    m.length = ctypes.sizeof(m)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    record = {
+        'at': core.now(),
+        'system_disk_free_gb': shutil.disk_usage(_system_drive_root()).free / GB,
+        'output_disk_free_gb': shutil.disk_usage(core.ROOT).free / GB,
+        'available_ram_gb': m.available / GB,
+        'total_ram_gb': m.total / GB,
+        'imaris_ram_gb': 0.0,
+    }
+    session = core.ROOT / 'runtime/native_session.json'
+    if session.exists():
+        try:
+            s = json.loads(session.read_text(encoding='utf-8'))
+            if isinstance(s, dict) and 'hwnd' in s and 'pid' in s:
+                actual = wintypes.DWORD()
+                ctypes.windll.user32.GetWindowThreadProcessId(int(s['hwnd']), ctypes.byref(actual))
+                if actual.value == int(s['pid']):
+                    record['imaris_ram_gb'] = working_set(int(s['pid'])) / GB
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    if full:
+        cache_roots = [
+            core.ROOT / 'runtime/cache',
+            core.ROOT / 'runtime/temp',
+            core.ROOT / 'inputs',
+            core.DATA / 'converted_sources',
+        ]
+        record['cache_gb'] = sum(size_tree(p) for p in cache_roots) / GB
+        for pattern in ('**/imported_*.ims', '**/native_preflight_*.ims', '**/pf_*.ims'):
+            for p in (core.DATA / 'runs').glob(pattern):
+                try:
+                    record['cache_gb'] += p.stat().st_size / GB
+                except OSError:
+                    pass
+        temp = Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'Temp'
+        files = list(temp.glob('ImarisDataCache64-*')) if temp.is_dir() else []
+        temp_bytes = 0
+        temp_count = 0
+        for p in files:
+            try:
+                if p.is_file():
+                    temp_bytes += p.stat().st_size
+                    temp_count += 1
+            except OSError:
+                continue
+        record['system_temp_imaris_files'] = temp_count
+        record['system_temp_imaris_gb'] = temp_bytes / GB
+    return record
+
+
+def violations(s, p):
+    checks = [
+        ('system_disk_free_gb', 'min_system_free_gb', '系统盘剩余空间'),
+        ('output_disk_free_gb', 'min_output_free_gb', '项目盘剩余空间'),
+        ('available_ram_gb', 'min_available_ram_gb', '可用运行内存'),
+    ]
+    messages = [label + '低于设定下限' for key, limit, label in checks if s[key] < p[limit]]
+    if s['imaris_ram_gb'] > p['max_imaris_ram_gb']:
+        messages.append('Imaris 运行内存超过设定上限')
+    if s.get('cache_gb', 0) > p['max_cache_gb']:
+        messages.append('项目缓存超过设定上限')
+    return messages
+
+
+def append_log(folder, record):
+    with (Path(folder) / 'resources.jsonl').open('a', encoding='utf-8') as f:
+        f.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+
+def exclusive_available(path):
+    k = ctypes.windll.kernel32
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)
+    if h == wintypes.HANDLE(-1).value:
+        return False
+    k.CloseHandle(h)
+    return True
+
+
+def cleanup(job_dir, source_hash, released, enabled=None, batch_folder=None):
+    if enabled is None:
+        enabled = policy()['cleanup_intermediates']
+    if not released or not enabled:
+        return {'removed': [], 'bytes': 0}
+    root = Path(job_dir).resolve()
+    if batch_folder:
+        from engine.output_route import checked
+        allowed_roots = (checked(batch_folder),)
+        if root.parent != allowed_roots[0] / 'field_jobs':
+            raise ValueError('[E_CLEANUP_PATH] 清理路径与指定批次不符')
+    else:
+        allowed_roots = (core.ROOT.resolve(), core.DATA.resolve())
+    if not any(a in root.parents for a in allowed_roots) or not list(root.glob('*/field_verified.json')):
+        raise ValueError('[E_CLEANUP_UNVERIFIED] 仅允许清理工具目录内已通过核验的任务中间文件')
+    candidates = (
+        list(root.glob('*/imported_*.ims'))
+        + list(root.glob('*/native_preflight_*.ims'))
+        + list(root.glob('pf_*.ims'))
+    )
+    for base in allowed_roots:
+        for ext in ('.oib', '.nd2'):
+            staged = base / 'inputs' / (source_hash[:20] + ext)
+            if staged.exists():
+                candidates.append(staged)
+    removed = []
+    count = 0
+    seen = set()
+    for p in candidates:
+        p = p.resolve()
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not any(a in p.parents for a in allowed_roots) or not p.is_file() or not exclusive_available(p):
+            continue
+        size = p.stat().st_size
+        p.unlink()
+        count += size
+        removed.append(str(p))
+    return {'removed': removed, 'bytes': count}

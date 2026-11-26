@@ -1,0 +1,9 @@
+numpy==2.5.4
+h5py==3.16.0
+oiffile==2026.10.15
+olefile==0.47
+tifffile==2026.11.12
+pillow==13.0.0
+imagecodecs==2026.11.11
+nd2==0.12.0
+openpyxl==3.1.5
