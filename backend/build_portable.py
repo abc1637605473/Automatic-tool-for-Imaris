@@ -134,7 +134,7 @@ def stage_python(runtime, scratch, sources):
 
     # Start-Tool uses the embedded interpreter for imports from the tool root.
     pth = runtime / "python313" / "python313._pth"
-    pth.write_text("python313.zip\n.\n../..\n../deps\n", encoding="ascii")
+    pth.write_text("python313.zip\n.\n..\\..\n..\\deps\n", encoding="ascii")
 
 
 def canonical_name(name):
