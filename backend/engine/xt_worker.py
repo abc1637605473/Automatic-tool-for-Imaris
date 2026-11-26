@@ -15,10 +15,11 @@ from ctypes import wintypes
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import local_env
-from native_paths import native
-from output_route import worker_path
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from engine import local_env
+from engine.native_paths import native
+from engine.output_route import worker_path
 
 CFG = local_env.load_config(persist=False)
 for key in ('TEMP', 'TMP'):

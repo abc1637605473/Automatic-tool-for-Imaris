@@ -657,17 +657,20 @@ class V041ReviewFixesTests(unittest.TestCase):
         fake_imaris_lib = types.SimpleNamespace()
         fake_imaris = types.SimpleNamespace()
         cfg = {'temp': str(self.tmp / 'runtime' / 'temp'), 'imaris_install': str(self.tmp), 'python_modern': sys.executable}
-        with patch.dict(sys.modules, {'ImarisLib': fake_imaris_lib, 'Imaris': fake_imaris}), \
+        with patch.dict(os.environ), \
+             patch.dict(sys.modules, {'ImarisLib': fake_imaris_lib, 'Imaris': fake_imaris}), \
+             patch('engine.local_env.ROOT', self.tmp), \
+             patch('engine.native_paths.ROOT', self.tmp), \
+             patch('engine.native_paths.RECORD', self.tmp / 'runtime' / 'native_drive.json'), \
              patch('engine.local_env.load_config', return_value=cfg), \
              patch('engine.local_env.is_valid_imaris_install', return_value=True):
             import importlib
+            sys.modules.pop('engine.xt_worker', None)
             xt_worker = importlib.import_module('engine.xt_worker')
             session = {'pid': 123, 'hwnd': 10, 'edit': [100, 200], 'unify': [150, 250], 'client_size': [1920, 1080], 'buttons_verified': True}
-            prof = xt_worker.ROOT / 'runtime/native_profile/profile.json'
-            prof.parent.mkdir(parents=True, exist_ok=True)
-            prof_existed = prof.exists()
-            prof_bak = prof.read_bytes() if prof_existed else None
-            try:
+            with patch.object(xt_worker, 'ROOT', self.tmp):
+                prof = xt_worker.ROOT / 'runtime/native_profile/profile.json'
+                prof.parent.mkdir(parents=True, exist_ok=True)
                 prof.write_text('{}', encoding='utf-8')
                 clicks = []
                 app_mock = types.SimpleNamespace(SetSurpassSelection=lambda _s: None, GetCurrentFileName=lambda: 'f.ims')
@@ -688,11 +691,6 @@ class V041ReviewFixesTests(unittest.TestCase):
                      patch.object(xt_worker, 'event', return_value=None):
                     xt_worker.unify(app_mock, surf_mock, self.tmp, session)
                 self.assertEqual(clicks, [[112, 205], [164, 255]])
-            finally:
-                if prof_existed and prof_bak is not None:
-                    prof.write_bytes(prof_bak)
-                elif not prof_existed:
-                    prof.unlink(missing_ok=True)
 
     # ---------------- E-2: Package import of engine.native_paths outside engine/ ----------------
     def test_e2_native_paths_package_import_works_without_engine_on_sys_path(self):
