@@ -171,4 +171,7 @@ def native(path):
 
 if __name__ == '__main__':
     record = ensure_alias(allow_fallback=True)
-    print(json.dumps(record, ensure_ascii=False), flush=True)
+    try:
+        print(json.dumps(record, ensure_ascii=False), flush=True)
+    except UnicodeEncodeError:
+        print(json.dumps(record, ensure_ascii=True), flush=True)

@@ -359,4 +359,8 @@ def set_imaris_install(path):
 
 
 if __name__ == '__main__':
-    print(json.dumps(load_config(persist=True), ensure_ascii=False, indent=2))
+    payload = load_config(persist=True)
+    try:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    except UnicodeEncodeError:
+        print(json.dumps(payload, ensure_ascii=True, indent=2))

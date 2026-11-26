@@ -275,4 +275,8 @@ if __name__ == '__main__':
         create_profile()
         print('PROFILE_CREATED')
     else:
-        print(json.dumps(verify_current(int(sys.argv[1]), '--check-only' not in sys.argv), ensure_ascii=False))
+        payload = verify_current(int(sys.argv[1]), '--check-only' not in sys.argv)
+        try:
+            print(json.dumps(payload, ensure_ascii=False))
+        except UnicodeEncodeError:
+            print(json.dumps(payload, ensure_ascii=True))

@@ -304,4 +304,7 @@ if __name__ == '__main__':
     capture(s, path)
     s['last_capture'] = str(path)
     core.atomic_json(p, s)
-    print(json.dumps(s, ensure_ascii=False), flush=True)
+    try:
+        print(json.dumps(s, ensure_ascii=False), flush=True)
+    except UnicodeEncodeError:
+        print(json.dumps(s, ensure_ascii=True), flush=True)

@@ -332,7 +332,10 @@ def verify(path, allow_incomplete=False, update_latest=True):
             core.DATA / 'latest_analysis.json',
             {'run_dir': str(out), 'manifest': str(path), 'status': 'complete', 'verification': verification},
         )
-    print(json.dumps(verification, ensure_ascii=False, indent=2), flush=True)
+    try:
+        print(json.dumps(verification, ensure_ascii=False, indent=2), flush=True)
+    except UnicodeEncodeError:
+        print(json.dumps(verification, ensure_ascii=True, indent=2), flush=True)
     return verification
 
 
