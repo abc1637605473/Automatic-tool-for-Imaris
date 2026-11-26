@@ -53,8 +53,9 @@ try {
     }
     $env:TEMP = $imarisLocal.temp
     $env:TMP = $imarisLocal.temp
-    if ($imarisLocal.native_drive -and (Test-Path -LiteralPath ($imarisLocal.native_drive + '\'))) {
-        $env:TEMP = $imarisLocal.native_drive + '\' + ([IO.Path]::GetFullPath($imarisLocal.temp).Substring($imarisWorkspace.Length).TrimStart('\'))
+    if ($imarisLocal.native_alias -and (Test-Path -LiteralPath $imarisLocal.native_alias)) {
+        $relTemp = ([IO.Path]::GetFullPath($imarisLocal.temp).Substring($imarisWorkspace.Length).TrimStart('\'))
+        $env:TEMP = if ($relTemp) { Join-Path $imarisLocal.native_alias $relTemp } else { $imarisLocal.native_alias }
         $env:TMP = $env:TEMP
     }
     $env:PIP_CACHE_DIR = $imarisLocal.pip_cache

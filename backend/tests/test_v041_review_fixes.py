@@ -661,7 +661,7 @@ class V041ReviewFixesTests(unittest.TestCase):
              patch.dict(sys.modules, {'ImarisLib': fake_imaris_lib, 'Imaris': fake_imaris}), \
              patch('engine.local_env.ROOT', self.tmp), \
              patch('engine.native_paths.ROOT', self.tmp), \
-             patch('engine.native_paths.RECORD', self.tmp / 'runtime' / 'native_drive.json'), \
+             patch('engine.native_paths.RECORD', self.tmp / 'runtime' / 'native_alias.json'), \
              patch('engine.local_env.load_config', return_value=cfg), \
              patch('engine.local_env.is_valid_imaris_install', return_value=True):
             import importlib

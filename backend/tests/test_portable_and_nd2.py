@@ -199,7 +199,7 @@ class PortableAndND2Tests(unittest.TestCase):
         self.assertEqual(errs, [])
         self.assertEqual(sample, {'group': 'Demo-Ctrl', 'mouse_id': 'M 001-DEMO', 'section_id': '1', 'field_id': '1'})
 
-        # Pure ASCII path should NOT need subst virtual drives (R:/S:)
+        # Pure ASCII path should NOT need an NTFS junction alias
         from engine import native_paths
         self.assertFalse(native_paths.needs_alias(Path(r'D:\Tools\MOAB2_ROI_Tool_Portable')))
         self.assertTrue(native_paths.needs_alias(Path(r'D:\LabData\示例批次\Tool')))

@@ -1,7 +1,9 @@
-"""Short native I/O alias; every alias is proved to resolve inside this tool folder."""
+"""Short native I/O alias via hidden NTFS directory junctions (zero virtual drives)."""
 import ctypes
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +12,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from engine.local_env import atomic_write_json, is_within_roots
-RECORD = ROOT / 'runtime' / 'native_drive.json'
+
+RECORD = ROOT / 'runtime' / 'native_alias.json'
+LEGACY_DRIVE_RECORD = ROOT / 'runtime' / 'native_drive.json'
+_FILE_ATTRIBUTE_HIDDEN = 0x2
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
 
 
 def needs_alias(path=ROOT):
@@ -18,106 +24,243 @@ def needs_alias(path=ROOT):
     return any(ord(ch) >= 128 for ch in s) or len(s) >= 180
 
 
-def save_drive_config(record):
+def _is_reparse_dir(path):
+    try:
+        st = Path(path).lstat()
+    except OSError:
+        return False
+    attrs = getattr(st, 'st_file_attributes', 0)
+    return stat.S_ISDIR(st.st_mode) and bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _set_hidden(path):
+    if os.name != 'nt':
+        return
+    try:
+        attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+        if attrs != -1 and not (attrs & _FILE_ATTRIBUTE_HIDDEN):
+            ctypes.windll.kernel32.SetFileAttributesW(str(path), attrs | _FILE_ATTRIBUTE_HIDDEN)
+    except Exception:
+        pass
+
+
+def _remove_junction_only(path):
+    """Remove an NTFS directory junction without touching anything inside its target."""
+    p = Path(path)
+    if not _is_reparse_dir(p):
+        return False
+    os.rmdir(str(p))
+    parent = p.parent
+    if parent.name == '.moab2_io' and parent.is_dir():
+        try:
+            os.rmdir(str(parent))
+        except OSError:
+            pass
+    return True
+
+
+def _candidate_alias_bases():
+    candidates = []
+    custom = os.environ.get('MOAB2_ALIAS_DIR', '').strip()
+    if custom:
+        candidates.append(Path(custom).expanduser())
+    if os.name == 'nt':
+        root_abs = Path(os.path.abspath(str(ROOT)))
+        if root_abs.drive and root_abs.drive.isascii():
+            candidates.append(Path(root_abs.drive + '\\') / '.moab2_io')
+        pub = os.environ.get('PUBLIC', r'C:\Users\Public').strip()
+        if pub:
+            candidates.append(Path(pub) / '.moab2_io')
+        local_app = os.environ.get('LOCALAPPDATA', '').strip()
+        if local_app:
+            candidates.append(Path(local_app) / '.moab2_io')
+    seen = set()
+    out = []
+    for base in candidates:
+        try:
+            full = os.path.abspath(str(base))
+        except OSError:
+            continue
+        if not full.isascii() or len(full) >= 120:
+            continue
+        key = os.path.normcase(full)
+        if key not in seen:
+            seen.add(key)
+            out.append(Path(full))
+    return out
+
+
+def _deterministic_link_name(root):
+    norm = os.path.normcase(os.path.abspath(str(Path(root).resolve())))
+    return 'm2_' + hashlib.sha256(norm.encode('utf-8')).hexdigest()[:10]
+
+
+def save_alias_config(record):
     p = ROOT / 'workspace_config.json'
     if p.exists():
         try:
             cfg = json.loads(p.read_text(encoding='utf-8'))
-            want = record.get('drive') if record else None
-            if want and cfg.get('native_drive') != want:
-                cfg['native_drive'] = want
-                atomic_write_json(p, cfg)
-            elif not want and 'native_drive' in cfg:
-                cfg.pop('native_drive', None)
+            want = record.get('alias_root') if record else None
+            changed = 'native_drive' in cfg
+            cfg.pop('native_drive', None)
+            if want and cfg.get('native_alias') != want:
+                cfg['native_alias'] = want
+                changed = True
+            elif not want and 'native_alias' in cfg:
+                cfg.pop('native_alias', None)
+                changed = True
+            if changed:
                 atomic_write_json(p, cfg)
         except (OSError, ValueError):
             pass
 
 
+save_drive_config = save_alias_config
+
+
 def release_alias():
-    if not RECORD.exists():
-        save_drive_config(None)
-        return {'released': None}
-    try:
-        old = json.loads(RECORD.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        old = {}
-    drive = old.get('drive')
-    if drive and os.path.isdir(drive + '\\'):
+    released = None
+    if RECORD.exists():
         try:
-            if os.path.samefile(drive + '\\', str(ROOT)):
-                subprocess.run(['subst.exe', drive, '/D'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            old = json.loads(RECORD.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            old = {}
+        alias_root = old.get('alias_root')
+        if alias_root:
+            p = Path(alias_root)
+            if _is_reparse_dir(p):
+                try:
+                    if not p.exists() or os.path.samefile(str(p), str(ROOT)):
+                        _remove_junction_only(p)
+                        released = str(p)
+                except OSError:
+                    pass
+        try:
+            RECORD.unlink()
         except OSError:
             pass
-    try:
-        RECORD.unlink()
-    except OSError:
-        pass
-    save_drive_config(None)
-    return {'released': drive}
+    if LEGACY_DRIVE_RECORD.exists():
+        try:
+            LEGACY_DRIVE_RECORD.unlink()
+        except OSError:
+            pass
+    save_alias_config(None)
+    return {'released': released}
 
 
 def ensure_alias(allow_fallback=True):
     if not needs_alias(ROOT):
-        if RECORD.exists():
+        if RECORD.exists() or LEGACY_DRIVE_RECORD.exists():
             release_alias()
         else:
-            save_drive_config(None)
-        return {'drive': None, 'physical_root': str(ROOT), 'verified_same_directory': True,
-                'note': 'Direct pure-ASCII path; no virtual subst drive needed.'}
+            save_alias_config(None)
+        return {
+            'alias_root': None,
+            'physical_root': str(ROOT),
+            'kind': 'direct',
+            'verified_same_directory': True,
+            'note': 'Direct pure-ASCII path; no path alias needed.',
+        }
+    if os.name != 'nt':
+        return {
+            'alias_root': None,
+            'physical_root': str(ROOT),
+            'kind': 'direct',
+            'verified_same_directory': False,
+            'note': 'Non-Windows host; using direct workspace path.',
+        }
     if RECORD.exists():
         try:
             old = json.loads(RECORD.read_text(encoding='utf-8'))
+            alias_root = str(old.get('alias_root') or '').strip()
             if (
-                old.get('drive')
-                and os.path.isdir(old['drive'] + '\\')
-                and os.path.samefile(old['drive'] + '\\', str(ROOT))
+                alias_root
+                and alias_root.isascii()
+                and _is_reparse_dir(alias_root)
+                and os.path.isdir(alias_root)
+                and os.path.samefile(alias_root, str(ROOT))
             ):
-                save_drive_config(old)
+                if LEGACY_DRIVE_RECORD.exists():
+                    try:
+                        LEGACY_DRIVE_RECORD.unlink()
+                    except OSError:
+                        pass
+                save_alias_config(old)
                 return old
         except (OSError, ValueError):
             pass
-    # Reuse any already-mounted subst drive pointing to this same physical directory first.
-    for letter in 'RSTUVWXYZQPONMLKJIHG':
-        drive = letter + ':'
-        buf = ctypes.create_unicode_buffer(32768)
-        if ctypes.windll.kernel32.QueryDosDeviceW(drive, buf, len(buf)):
-            if buf.value.startswith('\\??\\') and os.path.isdir(drive + '\\'):
-                try:
-                    if os.path.samefile(drive + '\\', str(ROOT)):
-                        record = {
-                            'drive': drive,
-                            'physical_root': str(ROOT),
-                            'verified_same_directory': True,
-                            'note': 'Temporary DOS drive alias; all files physically remain under physical_root. No data are moved.',
-                        }
-                        atomic_write_json(RECORD, record)
-                        save_drive_config(record)
-                        return record
-                except OSError:
-                    pass
-            continue
-        result = subprocess.run(['subst.exe', drive, str(ROOT)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if result.returncode:
-            continue
+
+    root_resolved = str(ROOT.resolve())
+    link_name = _deterministic_link_name(ROOT)
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    for base in _candidate_alias_bases():
         try:
-            if not os.path.samefile(drive + '\\', str(ROOT)):
-                continue
+            base.mkdir(parents=True, exist_ok=True)
         except OSError:
             continue
+        if base.name == '.moab2_io':
+            _set_hidden(base)
+        link = base / link_name
+        if not str(link).isascii() or len(str(link)) >= 180:
+            continue
+        reused = False
+        if link.exists() or _is_reparse_dir(link):
+            if _is_reparse_dir(link):
+                try:
+                    if link.exists() and os.path.samefile(str(link), root_resolved):
+                        reused = True
+                except OSError:
+                    reused = False
+                if not reused:
+                    try:
+                        _remove_junction_only(link)
+                    except OSError:
+                        continue
+            else:
+                continue
+        if not reused:
+            result = subprocess.run(
+                ['cmd.exe', '/d', '/c', 'mklink', '/J', str(link), root_resolved],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                creationflags=flags,
+            )
+            if result.returncode:
+                continue
+            if not _is_reparse_dir(link) or not os.path.isdir(str(link)):
+                continue
+            try:
+                if not os.path.samefile(str(link), root_resolved):
+                    continue
+            except OSError:
+                continue
         record = {
-            'drive': drive,
+            'alias_root': str(link),
             'physical_root': str(ROOT),
+            'kind': 'ntfs_junction',
             'verified_same_directory': True,
-            'note': 'Temporary DOS drive alias; all files physically remain under physical_root. No data are moved.',
+            'note': 'Hidden NTFS directory junction alias; no virtual drive letter is created and all files remain in physical_root.',
         }
         atomic_write_json(RECORD, record)
-        save_drive_config(record)
+        if LEGACY_DRIVE_RECORD.exists():
+            try:
+                LEGACY_DRIVE_RECORD.unlink()
+            except OSError:
+                pass
+        save_alias_config(record)
         return record
+
     if allow_fallback:
-        return {'drive': None, 'physical_root': str(ROOT), 'verified_same_directory': False,
-                'note': 'subst unavailable; using direct workspace path'}
-    raise RuntimeError('[E_SUBST_EXHAUSTED] 没有可用的空闲虚拟盘符用于映射中文/长路径，请将工具移至短英文路径（如 D:\\MOAB2_ROI_Tool）')
+        return {
+            'alias_root': None,
+            'physical_root': str(ROOT),
+            'kind': 'direct',
+            'verified_same_directory': False,
+            'note': 'NTFS junction unavailable; using direct workspace path.',
+        }
+    raise RuntimeError(
+        '[E_ALIAS_UNAVAILABLE] 无法为中文/超长路径创建隐藏 NTFS 目录联接，请将工具移至纯英文短路径（如 D:\\MOAB2_ROI_Tool）'
+    )
 
 
 def converter_temp(cfg):
@@ -127,13 +270,19 @@ def converter_temp(cfg):
         raise ValueError('转换器临时目录与当前工具不一致')
     if RECORD.is_file():
         record = json.loads(RECORD.read_text(encoding='utf-8'))
-        drive = record.get('drive', '')
-        if len(drive) != 2 or drive[0] not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' or drive[1] != ':':
-            raise ValueError('转换器临时目录的盘符记录无效')
-        mapped = Path(drive + '/')
+        alias_root = str(record.get('alias_root') or '').strip()
+        if not alias_root or not alias_root.isascii() or not Path(alias_root).is_absolute():
+            raise ValueError('转换器临时目录的短路径别名记录无效')
+        mapped = Path(alias_root)
         alias = mapped / 'runtime' / 'temp'
-        if not mapped.is_dir() or not alias.is_dir() or not mapped.samefile(ROOT) or not alias.samefile(temp):
-            raise ValueError('转换器临时目录的盘符映射已失效')
+        if (
+            not _is_reparse_dir(mapped)
+            or not mapped.is_dir()
+            or not alias.is_dir()
+            or not mapped.samefile(ROOT)
+            or not alias.samefile(temp)
+        ):
+            raise ValueError('转换器临时目录的短路径别名映射已失效')
         return str(alias)
     if str(temp).isascii() and not needs_alias(ROOT):
         return str(temp)
@@ -154,9 +303,10 @@ def native(path):
             return str(p)
         raise ValueError('[E_NATIVE_PATH_OOB] 原生 I/O 路径超出当前工具目录及用户数据目录范围')
     record = ensure_alias(allow_fallback=True)
-    if not record.get('drive'):
+    alias_root = record.get('alias_root')
+    if not alias_root:
         return str(p)
-    alias = record['drive'] + '\\' + str(p.relative_to(root))
+    alias = str(Path(alias_root) / p.relative_to(root))
     parent = Path(alias) if p.exists() else Path(alias).parent
     actual = p if p.exists() else p.parent
     if not actual.exists():

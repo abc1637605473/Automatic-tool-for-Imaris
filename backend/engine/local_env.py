@@ -318,16 +318,14 @@ def load_config(persist=False):
     if existing.get('user_data_dir'):
         cfg['user_data_dir'] = str(existing['user_data_dir'])
 
-    drive_record = ROOT / 'runtime' / 'native_drive.json'
-    if drive_record.is_file():
+    alias_record = ROOT / 'runtime' / 'native_alias.json'
+    if alias_record.is_file():
         try:
-            d = json.loads(drive_record.read_text(encoding='utf-8')).get('drive')
-            if d:
-                cfg['native_drive'] = d
+            alias_root = str(json.loads(alias_record.read_text(encoding='utf-8')).get('alias_root') or '').strip()
+            if alias_root and alias_root.isascii() and os.path.isdir(alias_root) and os.path.samefile(alias_root, str(ROOT)):
+                cfg['native_alias'] = alias_root
         except (OSError, ValueError):
             pass
-    elif existing.get('native_drive'):
-        cfg['native_drive'] = existing['native_drive']
 
     if persist:
         for rel in (

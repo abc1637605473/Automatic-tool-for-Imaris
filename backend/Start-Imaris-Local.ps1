@@ -16,10 +16,12 @@ if (-not $imarisLocal.imaris_install -or -not (Test-Path -LiteralPath (Join-Path
     throw '[E_IMARIS_PATH] 未找到有效的 Imaris 10.1 安装目录，请先在统计页面的环境与校准面板中选择 Imaris 安装路径。'
 }
 function Get-ImarisNativePath([string]$Path) {
-    if ($imarisLocal.native_drive -and (Test-Path -LiteralPath ($imarisLocal.native_drive + '\'))) {
+    if ($imarisLocal.native_alias -and (Test-Path -LiteralPath $imarisLocal.native_alias)) {
         $imarisFull = [IO.Path]::GetFullPath($Path)
         if (($imarisFull -ne $imarisWorkspace) -and (-not $imarisFull.StartsWith($imarisWorkspace + '\', [StringComparison]::OrdinalIgnoreCase))) { throw '[E_IMARIS_PATH_OOB] 缓存路径超出当前工具目录范围。' }
-        return $imarisLocal.native_drive + '\' + $imarisFull.Substring($imarisWorkspace.Length).TrimStart('\')
+        $rel = $imarisFull.Substring($imarisWorkspace.Length).TrimStart('\')
+        if ($rel) { return (Join-Path $imarisLocal.native_alias $rel) }
+        return $imarisLocal.native_alias
     }
     return $Path
 }
