@@ -23,15 +23,34 @@ function Test-SameDirectoryPath {
 $roiState = Join-Path $PSScriptRoot 'runtime\server.json'
 if (-not (Test-Path -LiteralPath $roiState)) { Write-Output '未找到正在运行的本地服务记录（runtime\server.json）。'; return }
 $roiInfo = Get-Content -LiteralPath $roiState -Raw -Encoding UTF8 | ConvertFrom-Json
-try { $roiProbe = Invoke-RestMethod -Uri ($roiInfo.url + 'api/state') -TimeoutSec 2 }
-catch { Write-Output '本地服务未响应，无需停止进程。'; return }
-if ((-not (Test-SameDirectoryPath -Left $roiInfo.root -Right $PSScriptRoot)) -or (-not (Test-SameDirectoryPath -Left $roiProbe.root -Right $PSScriptRoot))) {
-    throw '检测到端口上的服务不属于当前工具目录，已拒绝停止。'
+if (-not (Test-SameDirectoryPath -Left $roiInfo.root -Right $PSScriptRoot)) {
+    throw '服务记录不属于当前工具目录，已拒绝停止。'
 }
-$null = Invoke-RestMethod -Uri ($roiInfo.url + 'api/shutdown') -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 3
+$roiProbe = $null
+try { $roiProbe = Invoke-RestMethod -Uri ($roiInfo.url + 'api/state') -TimeoutSec 2 }
+catch {
+    # A stopped service leaves its record behind. Allow cleanup after its process exits.
+    $roiPid = 0
+    if ((-not [int]::TryParse([string]$roiInfo.pid, [ref]$roiPid)) -or $roiPid -le 0 -or
+        (Get-Process -Id $roiPid -ErrorAction SilentlyContinue)) {
+        Write-Output '本地服务未响应，暂时保留目录联接。'
+        return
+    }
+}
+if ($roiProbe) {
+    if (-not (Test-SameDirectoryPath -Left $roiProbe.root -Right $PSScriptRoot)) {
+        throw '检测到端口上的服务不属于当前工具目录，已拒绝停止。'
+    }
+    $null = Invoke-RestMethod -Uri ($roiInfo.url + 'api/shutdown') -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 3
+}
 if (-not (Get-Process -Name Imaris -ErrorAction SilentlyContinue)) {
     if ($pyModern -and (Test-Path -LiteralPath $pyModern)) {
-        & $pyModern -B -c "import sys; sys.path.insert(0, sys.argv[1]); from engine import native_paths; native_paths.release_alias()" $PSScriptRoot | Out-Null
+        $aliasReport = & $pyModern -B -c "import json, sys; sys.path.insert(0, sys.argv[1]); from engine import native_paths; print(json.dumps(native_paths.release_alias()))" $PSScriptRoot
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning '无法确认目录联接已清理。请在恢复 Imaris 缓存设置后再次运行停止脚本。'
+        } elseif (($aliasReport | ConvertFrom-Json).retained) {
+            Write-Warning '目录联接已保留。若 Imaris 缓存仍使用此联接，请先恢复原缓存设置，再运行停止脚本。'
+        }
     }
 }
 Write-Output '已安全停止本地选区服务，选区数据保留在 data\project.json。'

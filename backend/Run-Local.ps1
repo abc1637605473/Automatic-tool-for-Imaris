@@ -15,6 +15,7 @@ if (-not (Test-Path -LiteralPath $pyModern)) {
 if (-not $pyModern -or -not (Test-Path -LiteralPath $pyModern)) {
     throw '未找到内置便携 Python 3.13（runtime\python313\python.exe），且系统 py -3.13 不可用；请重新解压完整便携包或安装 Python 3.13。'
 }
+try { $null = & $pyModern -B -X utf8 (Join-Path $imarisWorkspace 'engine\native_paths.py') } catch { }
 $null = & $pyModern -B -X utf8 (Join-Path $imarisWorkspace 'engine\local_env.py')
 $imarisLocal = Get-Content -LiteralPath (Join-Path $imarisWorkspace 'workspace_config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $imarisOldEnvironment = @{}

@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'engine'))
 import core
 import local_env
+import native_paths
 import resources
 import session_profile
 from native_session import binding, capture, process_exe_name, u
@@ -49,7 +50,15 @@ def native_windows(restore_minimized=False):
     return list(by_pid.values())
 
 
+def _imaris_process_running():
+    return subprocess.run(
+        ['powershell.exe', '-NoProfile', '-Command', 'if (Get-Process -Name Imaris -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ).returncode == 0
+
+
 def ensure_managed_imaris(allow_existing_if_matching=True, require_window=True):
+    native_paths.ensure_alias(allow_fallback=True)
     cfg = local_env.load_config(persist=True)
     local_env.check_xt_python(cfg)
     if not local_env.is_valid_imaris_install(cfg.get('imaris_install')):
@@ -59,10 +68,8 @@ def ensure_managed_imaris(allow_existing_if_matching=True, require_window=True):
     if len(windows) > 1:
         raise ValueError('检测到多个 Imaris.exe 实例窗口（PID：%s），请仅保留一个 Imaris 主程序后重试' % ', '.join(str(w['pid']) for w in windows))
     old = json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {}
-    imaris_running = subprocess.run(
-        ['powershell.exe', '-NoProfile', '-Command', 'if (Get-Process -Name Imaris -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }'],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    ).returncode == 0
+    imaris_running = _imaris_process_running()
+    launched_fresh = False
     if not windows and not imaris_running:
         try:
             proc = subprocess.run(
@@ -76,6 +83,7 @@ def ensure_managed_imaris(allow_existing_if_matching=True, require_window=True):
             raise RuntimeError('[E_IMARIS_START_TIMEOUT] 启动受管 Imaris 超时（超过 60 秒），请检查 Imaris 安装与系统权限')
         if proc.returncode:
             raise RuntimeError(proc.stdout.decode('utf-8', 'replace'))
+        launched_fresh = True
         for _ in range(80):
             windows = native_windows(restore_minimized=True)
             if windows:
@@ -122,10 +130,12 @@ def ensure_managed_imaris(allow_existing_if_matching=True, require_window=True):
         ice_hint = '\n注意：所选 Imaris 目录中未找到 ImarisServerIce.exe；若无法连接 4029 端口，请检查是否被杀毒软件隔离或安装不完整。' if ice_missing else ''
         detail = ('\n' + last_err) if last_err else ''
         raise RuntimeError('ImarisXT 连接未就绪（请确认 Imaris 已完全打开、无阻塞弹窗且 4029 端口正常）' + ice_hint + detail)
+    if launched_fresh:
+        time.sleep(1.5)
     return (windows[0]['pid'] if windows else None), cfg
 
 
-def run_xt_check():
+def _run_xt_check_once():
     pid, cfg = ensure_managed_imaris(allow_existing_if_matching=True, require_window=False)
     res = subprocess.run(
         [cfg['python37'], '-B', '-X', 'utf8', str(ROOT / 'engine/xt_worker.py'), 'xt-check'],
@@ -134,7 +144,18 @@ def run_xt_check():
         stderr=subprocess.STDOUT,
         timeout=35,
     )
+    return pid, cfg, res
+
+
+def run_xt_check():
+    pid, cfg, res = _run_xt_check_once()
     out = res.stdout.decode('utf-8', 'replace').strip()
+    transient_markers = ('ConnectionLostException', 'ConnectionRefusedException', 'E_XT_NO_APP')
+    if res.returncode and any(marker in out for marker in transient_markers):
+        time.sleep(0.8)
+        if not _imaris_process_running():
+            pid, cfg, res = _run_xt_check_once()
+            out = res.stdout.decode('utf-8', 'replace').strip()
     if res.returncode:
         record = {'xt_ok': False, 'python37': cfg['python37'], 'imaris_install': cfg['imaris_install'], 'error': out, 'checked_at': core.now()}
         core.atomic_json(ROOT / 'runtime' / 'xt_check.json', record)

@@ -15,6 +15,9 @@ DEFAULTS = {
     'min_available_ram_gb': 1.0,
     'max_cache_gb': 20.0,
     'max_imaris_ram_gb': 10.0,
+    'recycle_imaris_ram_gb': 6.0,
+    'recycle_min_available_ram_gb': 2.0,
+    'recycle_every_n_fields': 15,
     'cleanup_intermediates': True,
 }
 LOW_RAM_DEFAULTS = {
@@ -23,6 +26,9 @@ LOW_RAM_DEFAULTS = {
     'min_available_ram_gb': 0.2,
     'max_cache_gb': 10.0,
     'max_imaris_ram_gb': 6.0,
+    'recycle_imaris_ram_gb': 2.5,
+    'recycle_min_available_ram_gb': 1.2,
+    'recycle_every_n_fields': 8,
     'cleanup_intermediates': True,
 }
 
@@ -105,6 +111,79 @@ def working_set(pid):
         return c.working if fn(h, ctypes.byref(c), c.cb) else 0
     finally:
         k.CloseHandle(h)
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [('low', wintypes.DWORD), ('high', wintypes.DWORD)]
+
+
+def current_imaris_pid():
+    """Return tracked managed Imaris PID if its window is still valid, else None."""
+    if os.name != 'nt':
+        return None
+    session = core.ROOT / 'runtime/native_session.json'
+    if not session.exists():
+        return None
+    try:
+        s = json.loads(session.read_text(encoding='utf-8'))
+        if not isinstance(s, dict) or not s.get('pid') or not s.get('hwnd'):
+            return None
+        pid = int(s['pid'])
+        actual = wintypes.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(int(s['hwnd']), ctypes.byref(actual))
+        if actual.value == pid and pid > 0:
+            return pid
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+def process_cpu_seconds(pid):
+    """Return cumulative kernel+user CPU seconds for a Windows process, or None."""
+    if os.name != 'nt' or not pid:
+        return None
+    try:
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return None
+        try:
+            creation = _FILETIME()
+            exit_t = _FILETIME()
+            kernel = _FILETIME()
+            user = _FILETIME()
+            if not k.GetProcessTimes(h, ctypes.byref(creation), ctypes.byref(exit_t), ctypes.byref(kernel), ctypes.byref(user)):
+                return None
+            k_ticks = (kernel.high << 32) | kernel.low
+            u_ticks = (user.high << 32) | user.low
+            return (k_ticks + u_ticks) * 1e-7
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        return None
+
+
+def should_recycle(s, p, fields_since_recycle=0):
+    """Return non-empty list of reasons when managed Imaris should gracefully restart between fields."""
+    imaris_ram = float(s.get('imaris_ram_gb') or 0.0)
+    if imaris_ram <= 0.1:
+        return []
+    base = default_policy()
+    rec_ram = float(p.get('recycle_imaris_ram_gb', base['recycle_imaris_ram_gb']))
+    rec_avail = float(p.get('recycle_min_available_ram_gb', base['recycle_min_available_ram_gb']))
+    every_n = int(p.get('recycle_every_n_fields', base['recycle_every_n_fields']))
+    reasons = []
+    if imaris_ram >= rec_ram:
+        reasons.append('Imaris 内存已达 %.2f GB（自动回收阈值 %.2f GB）' % (imaris_ram, rec_ram))
+    avail_ram = float(s.get('available_ram_gb') or 0.0)
+    if avail_ram <= rec_avail and imaris_ram >= min(1.5, rec_ram * 0.5):
+        reasons.append('系统可用内存降至 %.2f GB（自动回收阈值 %.2f GB）' % (avail_ram, rec_avail))
+    if every_n >= 1 and int(fields_since_recycle) >= every_n:
+        reasons.append('已连续处理 %d 个视野（定期回收周期 %d）' % (int(fields_since_recycle), every_n))
+    return reasons
 
 
 def size_tree(path):

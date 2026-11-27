@@ -2,6 +2,7 @@
 import ctypes
 import hashlib
 import json
+import ntpath
 import os
 import stat
 import subprocess
@@ -17,6 +18,12 @@ RECORD = ROOT / 'runtime' / 'native_alias.json'
 LEGACY_DRIVE_RECORD = ROOT / 'runtime' / 'native_drive.json'
 _FILE_ATTRIBUTE_HIDDEN = 0x2
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+# These are the current-user values written by Start-Imaris-Local.ps1.
+_IMARIS_CACHE_KEYS = (
+    ('DataBlockCaching', 'FilePath'),
+    ('Files', 'TemporaryPath'),
+    ('DataManagementSystem', 'CacheLocation'),
+)
 
 
 def needs_alias(path=ROOT):
@@ -44,11 +51,41 @@ def _set_hidden(path):
         pass
 
 
+def _imaris_cache_paths():
+    if os.name != 'nt':
+        return
+    import winreg
+
+    root = r'Software\Bitplane\Imaris x64 10.1'
+    for section, name in _IMARIS_CACHE_KEYS:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root + '\\' + section) as key:
+                value, kind = winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            continue
+        if isinstance(value, str) and value.strip():
+            yield winreg.ExpandEnvironmentStrings(value) if kind == winreg.REG_EXPAND_SZ else value
+
+
+def _normalized_registry_path(value):
+    value = value.strip().strip('"').replace('/', '\\')
+    if value[:8].upper() == '\\\\?\\UNC\\':
+        value = '\\\\' + value[8:]
+    elif value.startswith('\\\\?\\'):
+        value = value[4:]
+    return ntpath.normcase(ntpath.normpath(value))
+
+
 def _remove_junction_only(path):
     """Remove an NTFS directory junction without touching anything inside its target."""
     p = Path(path)
     if not _is_reparse_dir(p):
         return False
+    alias = _normalized_registry_path(str(p))
+    for value in _imaris_cache_paths():
+        cache_path = _normalized_registry_path(value)
+        if cache_path == alias or cache_path.startswith(alias + '\\'):
+            raise PermissionError('Imaris cache settings still reference the directory junction.')
     os.rmdir(str(p))
     parent = p.parent
     if parent.name == '.moab2_io' and parent.is_dir():
@@ -130,11 +167,11 @@ def release_alias():
             p = Path(alias_root)
             if _is_reparse_dir(p):
                 try:
-                    if not p.exists() or os.path.samefile(str(p), str(ROOT)):
-                        _remove_junction_only(p)
+                    if (not p.exists() or os.path.samefile(str(p), str(ROOT))) and _remove_junction_only(p):
                         released = str(p)
                 except OSError:
-                    pass
+                    # Keep the alias record so cleanup can be retried after restoring the registry.
+                    return {'released': None, 'retained': str(p)}
         try:
             RECORD.unlink()
         except OSError:
@@ -320,7 +357,10 @@ def native(path):
 
 
 if __name__ == '__main__':
-    record = ensure_alias(allow_fallback=True)
+    if '--release' in sys.argv[1:]:
+        record = release_alias()
+    else:
+        record = ensure_alias(allow_fallback=True)
     try:
         print(json.dumps(record, ensure_ascii=False), flush=True)
     except UnicodeEncodeError:

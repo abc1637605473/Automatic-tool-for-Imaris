@@ -360,7 +360,64 @@ def verify_batch(run_id=None):
         else:
             raise ValueError('[E_RECOVERY_BAD_MANIFEST] 该批次缺少执行清单，无法核验')
     rid = _custom_run_id(target_dir) if target_dir.name == 'batch' else target_dir.name
-    from completion_recovery import RecoveryError, ensure_complete
+    from completion_recovery import RecoveryError, ensure_complete, verify_single_field_job
+    bs_path = target_dir / 'batch_state.json'
+    fv_path = target_dir / 'final_verified.json'
+    if bs_path.is_file() and not fv_path.is_file():
+        bs_obj, bs_err = _read_json_safe(bs_path, expect_dict=True)
+        if bs_err:
+            raise ValueError('[E_CORRUPT_BATCH_STATE] 批次检查点损坏：%s' % bs_err)
+        if bs_obj.get('status') != 'complete':
+            from engine import verify_run
+            damaged = []
+            for item in (bs_obj.get('fields') or []):
+                if not isinstance(item, dict) or item.get('status') not in ('complete', 'needs_repair'):
+                    continue
+                job = (target_dir / 'field_jobs' / item.get('id', '')).resolve()
+                child = job / 'execution_manifest.json'
+                try:
+                    if not child.is_file():
+                        raise ValueError('[E_RECOVERY_BAD_MANIFEST] 视野缺少执行清单')
+                    child_obj = json.loads(child.read_text(encoding='utf-8'))
+                    has_conv = all(
+                        r.get('converted_source') and Path(r['converted_source']).is_file()
+                        for r in (child_obj.get('approved') or [])
+                    )
+                    if has_conv:
+                        verify_run.verify(child, update_latest=False)
+                    else:
+                        verify_single_field_job(job, child)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    damaged.append({
+                        'id': item.get('id', ''),
+                        'source': item.get('source', ''),
+                        'image': item.get('image', ''),
+                        'error': str(exc),
+                    })
+            if damaged:
+                core.atomic_json(
+                    target_dir / 'repair_state.json',
+                    {
+                        'status': 'needs_repair',
+                        'error': damaged[0]['error'],
+                        'damaged_fields': damaged,
+                        'repairable': True,
+                        'delivery_only': False,
+                        'damaged_deliveries': [],
+                    },
+                )
+                _invalidate_history_cache()
+                return {
+                    'verified': False,
+                    'needs_repair': True,
+                    'run_id': rid,
+                    'repairable': True,
+                    'delivery_only': False,
+                    'damaged_fields': damaged,
+                    'damaged_deliveries': [],
+                    'error': damaged[0]['error'],
+                }
+            raise ValueError('[E_BATCH_INCOMPLETE] 该批次尚未完成全部视野，已完成视野核验正常，请点击“继续”完成剩余视野后再执行整批核验')
     try:
         rec_stats, rec_deliv, linked = ensure_complete(
             {'run_dir': str(target_dir), 'manifest': str(manifest_path)},
@@ -676,10 +733,12 @@ def ensure_native_session(manifest):
     if len(windows) > 1:
         raise ValueError('[E_MULTI_IMARIS] 检测到多个 Imaris 窗口，请保留本工具实例后重试')
     old = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
+    ensure_alias(allow_fallback=True)
     cfg = local_env.load_config(persist=True)
     local_env.check_xt_python(cfg)
     if not local_env.is_valid_imaris_install(cfg.get('imaris_install')):
         raise ValueError('[E_IMARIS_PATH] 未找到有效的 Imaris 10.1 安装目录，请先在统计页面设置 Imaris 路径')
+    launched_fresh = False
     if not windows:
         try:
             proc = subprocess.run(
@@ -693,6 +752,7 @@ def ensure_native_session(manifest):
             raise RuntimeError('[E_IMARIS_START_TIMEOUT] 启动受管 Imaris 超时（超过 60 秒），请检查系统权限或 Imaris 路径')
         if proc.returncode:
             raise RuntimeError(proc.stdout.decode('utf-8', 'replace'))
+        launched_fresh = True
         for _ in range(80):
             windows = native_windows()
             if windows:
@@ -724,9 +784,140 @@ def ensure_native_session(manifest):
         time.sleep(0.35)
     if not ready:
         raise RuntimeError('[E_XT_NOT_READY] ImarisXT 连接尚未就绪，未提交建面')
+    if launched_fresh:
+        time.sleep(1.5)
+    need_preflight = launched_fresh or (old.get('pid') != windows[0]['pid']) or (not old.get('buttons_verified'))
+    if not need_preflight:
+        from engine.native_session import binding, restore_client_size
+        try:
+            cur = binding(windows[0]['pid'])
+            if (
+                isinstance(old.get('edit'), list)
+                and len(old['edit']) == 2
+                and isinstance(old.get('unify'), list)
+                and len(old['unify']) == 2
+                and cur.get('dpi') == old.get('dpi')
+            ):
+                if cur.get('client_size') != old.get('client_size') and old.get('client_size'):
+                    if restore_client_size(cur['hwnd'], old['client_size'][0], old['client_size'][1]):
+                        cur = binding(windows[0]['pid'])
+                if cur.get('client_size') == old.get('client_size'):
+                    refreshed = dict(old)
+                    refreshed['hwnd'] = cur['hwnd']
+                    refreshed['client_size'] = cur['client_size']
+                    refreshed['buttons_verified'] = True
+                    core.atomic_json(p, refreshed)
+                    return
+        except Exception:
+            pass
     command('prepare', manifest, 'native_prepare.log')
     verify_current(windows[0]['pid'])
     command('unify-preflight', manifest, 'native_prepare.log')
+
+
+def _pid_alive(pid):
+    if not pid or os.name != 'nt':
+        return False
+    try:
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k.GetExitCodeProcess.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD()
+            return bool(k.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259)
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def recycle_native_session(reason='', force_kill=False):
+    """Gracefully quit (or force-kill when hung) the managed Imaris instance to reclaim RAM and clear stalls."""
+    session_path = ROOT / 'runtime' / 'native_session.json'
+    old, _ = _read_json_safe(session_path, expect_dict=True)
+    tracked_pid = old.get('pid') if isinstance(old, dict) and type(old.get('pid')) is int and old.get('pid') > 0 else None
+    try:
+        windows = native_windows()
+    except Exception:
+        windows = []
+    if not tracked_pid and len(windows) == 1:
+        tracked_pid = windows[0]['pid']
+    cfg = local_env.load_config(persist=False)
+    py37 = cfg.get('python37')
+    still_alive = _pid_alive(tracked_pid) if tracked_pid else bool(windows)
+    if not force_kill and still_alive and py37 and Path(str(py37)).is_file():
+        try:
+            subprocess.run(
+                [py37, '-B', '-X', 'utf8', str(ROOT / 'engine/xt_worker.py'), 'quit', '--app-id', '0'],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=25,
+            )
+        except Exception:
+            pass
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if tracked_pid:
+                still_alive = _pid_alive(tracked_pid)
+            else:
+                try:
+                    still_alive = bool(native_windows())
+                except Exception:
+                    still_alive = False
+            if not still_alive:
+                break
+            time.sleep(0.3)
+    if tracked_pid and (_pid_alive(tracked_pid) or force_kill):
+        if os.name == 'nt':
+            try:
+                subprocess.run(
+                    ['taskkill', '/PID', str(tracked_pid), '/T', '/F'],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=15,
+                )
+            except Exception:
+                pass
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and _pid_alive(tracked_pid):
+                time.sleep(0.25)
+    if os.name == 'nt':
+        try:
+            subprocess.run(
+                [
+                    'powershell.exe',
+                    '-NoProfile',
+                    '-Command',
+                    'if (-not (Get-Process -Name Imaris -ErrorAction SilentlyContinue)) { Get-Process -Name ImarisServerIce -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }',
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=10,
+            )
+        except Exception:
+            pass
+    idle_dir = ROOT / 'runtime' / 'temp'
+    if idle_dir.is_dir():
+        for idle_file in idle_dir.glob('batch_idle_*.ims'):
+            try:
+                idle_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if isinstance(old, dict):
+        updated = dict(old)
+        updated['buttons_verified'] = False
+        updated.pop('pid', None)
+        updated.pop('hwnd', None)
+        core.atomic_json(session_path, updated)
+    time.sleep(1.0)
+    return {'recycled': True, 'reason': str(reason), 'force_kill': bool(force_kill)}
 
 
 def prepare_field_repair(folder, damaged_fields):
@@ -749,9 +940,14 @@ def prepare_field_repair(folder, damaged_fields):
             reset_ids.append(item['id'])
             job = folder / 'field_jobs' / item['id']
             if job.is_dir():
-                for fname in ('execution_manifest.json', 'results.json', 'final_verified.json'):
+                for fname in ('execution_manifest.json', 'results.json', 'final_verified.json', 'preflight.json', 'worker_completed.json', 'released.json'):
                     (job / fname).unlink(missing_ok=True)
-                for p in list(job.glob('*/field_verified.json')) + list(job.glob('*/field_pending_verification.json')):
+                for p in (
+                    list(job.glob('*/field_verified.json'))
+                    + list(job.glob('*/field_pending_verification.json'))
+                    + list(job.glob('*/saved_metadata.json'))
+                    + list(job.glob('*/provisional.json'))
+                ):
                     p.unlink(missing_ok=True)
     if not reset_ids:
         raise ValueError('未在检查点中找到对应受损视野')
@@ -764,7 +960,16 @@ def prepare_field_repair(folder, damaged_fields):
     for fname in ('final_verified.json', 'results.json', 'repair_state.json'):
         (folder / fname).unlink(missing_ok=True)
     manifest_file = folder / 'execution_manifest.json'
-    core.atomic_json(core.DATA / 'latest_analysis.json', {'run_dir': str(folder), 'manifest': str(manifest_file), 'status': 'queued'})
+    prev_latest = load_latest()
+    is_default_run = folder.parent == (core.DATA / 'runs').resolve()
+    points_here = bool(prev_latest and prev_latest.get('run_dir') and Path(prev_latest['run_dir']).resolve() == folder)
+    if is_default_run or points_here:
+        latest_entry = {'run_dir': str(folder), 'manifest': str(manifest_file), 'status': 'queued'}
+        if prev_latest and points_here and prev_latest.get('output_dir'):
+            latest_entry['output_dir'] = prev_latest['output_dir']
+        elif folder.name == 'batch':
+            latest_entry['output_dir'] = str(folder.parent)
+        core.atomic_json(core.DATA / 'latest_analysis.json', latest_entry)
     return str(manifest_file)
 
 
@@ -924,7 +1129,8 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
                     if not profile_status().get('calibrated'):
                         raise ValueError('当前电脑尚未校准 Imaris 的 Edit / Unify 按钮位置，请先在统计页面点击“校准 Imaris 按钮”完成一次向导')
                     routed_manifest = prepare_field_repair(latest['run_dir'], exc.damaged_fields)
-                    latest = load_latest()
+                    latest['manifest'] = routed_manifest
+                    latest['status'] = 'queued'
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError, RuntimeError) as exc:
                     core.atomic_json(Path(latest['run_dir']) / 'repair_state.json', {'status': 'needs_repair', 'error': str(exc), 'repairable': False})
                     raise ValueError('已完成批次的统计或核验文件需要修复：%s' % exc) from exc
@@ -958,6 +1164,18 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
             raise ValueError('[E_REPAIR_TARGET_MISMATCH] 未找到与当前选区匹配的待修复批次检查点，已拒绝创建新批次')
         if resume_latest and latest:
             _verify_resumed_sources(current, routed_manifest or latest.get('manifest'))
+        if repair and latest and latest.get('status') != 'complete':
+            rep_info = repair_status(latest['run_dir'])
+            if rep_info.get('repairable') and rep_info.get('damaged_fields'):
+                from engine.session_profile import profile_status
+                cfg_chk = local_env.load_config(persist=True)
+                if not local_env.is_valid_imaris_install(cfg_chk.get('imaris_install')):
+                    raise ValueError('未检测到有效的 Imaris 10.1 安装目录，请先在“环境自检与校准”中选择 Imaris 安装目录')
+                if not profile_status().get('calibrated'):
+                    raise ValueError('当前电脑尚未校准 Imaris 的 Edit / Unify 按钮位置，请先在统计页面点击“校准 Imaris 按钮”完成一次向导')
+                routed_manifest = prepare_field_repair(latest['run_dir'], rep_info['damaged_fields'])
+                latest['manifest'] = routed_manifest
+                latest['status'] = 'queued'
         if not resume_latest and skip_completed:
             import sample_registry
             eligible = sample_registry.report(current)
@@ -1016,7 +1234,9 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
                     LIVE,
                     stop_event=STOP_EVENT,
                     continue_on_error=continue_on_error,
+                    max_field_retries=2,
                     live_lock=LOCK,
+                    recycle_session=recycle_native_session,
                 )
                 if isinstance(outcome, dict) and outcome.get('partial_failed'):
                     final_live = {'running': False, 'run_dir': '', 'stage': '部分视野已完成并保留检查点，存在失败视野可重试', 'error': outcome.get('error')}

@@ -565,12 +565,56 @@ def _close_job_object(hjob):
             pass
 
 
+STALL_TIMEOUT_SEC = 120.0
+STALL_CPU_IDLE_SEC = 60.0
+STALL_HARD_TIMEOUT_SEC = 240.0
+
+
 def _live_update(live, live_lock=None, **kw):
     if live_lock is not None:
         with live_lock:
             live.update(kw)
     else:
         live.update(kw)
+
+
+def _job_activity_markers(job):
+    markers = []
+    for name in ('progress.json', 'events.jsonl', 'worker.log'):
+        p = job / name
+        try:
+            st = p.stat()
+            markers.append((name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            markers.append((name, None, None))
+    ims_count = 0
+    ims_bytes = 0
+    try:
+        for p in job.rglob('*.ims'):
+            try:
+                ims_count += 1
+                ims_bytes += p.stat().st_size
+            except OSError:
+                pass
+    except OSError:
+        pass
+    markers.append(('ims', ims_count, ims_bytes))
+    return tuple(markers)
+
+
+def _cleanup_retry_scratch(job):
+    """Remove uncommitted partial worker checkpoints before retrying a crashed or stalled field."""
+    for name in ('preflight.json', 'worker_completed.json', 'released.json', 'progress.json'):
+        try:
+            (job / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    for pattern in ('pf_*.ims', 'native_preflight_*.ims', '*/native_preflight_*.ims', '*/field_pending_verification.json'):
+        for p in job.glob(pattern):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None):
@@ -594,12 +638,17 @@ def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None)
             sampled = 0
             stop_time = None
             started = time.monotonic()
+            last_activity = started
+            last_markers = _job_activity_markers(job)
+            last_cpu = None
+            zero_cpu_since = None
             while proc.poll() is None:
+                now = time.monotonic()
                 if _is_stop_requested(parent, stop_event):
                     (parent / 'STOP_REQUESTED').touch()
                     (job / 'STOP_REQUESTED').touch()
-                    stop_time = stop_time or time.monotonic()
-                if time.monotonic() - sampled >= 5:
+                    stop_time = stop_time or now
+                if now - sampled >= 5:
                     snap = resources.sample(full=True)
                     resources.append_log(parent, snap)
                     state['resources'] = snap
@@ -609,10 +658,48 @@ def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None)
                         state['resource_stop_reason'] = problems
                         (parent / 'STOP_REQUESTED').touch()
                         (job / 'STOP_REQUESTED').touch()
-                        stop_time = stop_time or time.monotonic()
+                        stop_time = stop_time or now
                     update(parent, state)
-                    sampled = time.monotonic()
-                if time.monotonic() - started > 7200 or (stop_time and time.monotonic() - stop_time > 90):
+                    sampled = now
+                if not stop_time and mode in ('run', 'prepare', 'unify-preflight', 'release') and (now - last_activity >= min(STALL_TIMEOUT_SEC, STALL_HARD_TIMEOUT_SEC) or now - sampled < 0.3):
+                    cur_markers = _job_activity_markers(job)
+                    if cur_markers != last_markers:
+                        last_markers = cur_markers
+                        last_activity = now
+                        zero_cpu_since = None
+                    imaris_pid = resources.current_imaris_pid()
+                    cur_cpu = resources.process_cpu_seconds(imaris_pid) if imaris_pid else None
+                    if cur_cpu is not None:
+                        if last_cpu is not None and (cur_cpu - last_cpu) < 0.05:
+                            zero_cpu_since = zero_cpu_since or now
+                        else:
+                            zero_cpu_since = None
+                        last_cpu = cur_cpu
+                    else:
+                        last_cpu = None
+                        zero_cpu_since = None
+                    idle_sec = now - last_activity
+                    cpu_deadlocked = (
+                        idle_sec >= STALL_TIMEOUT_SEC
+                        and zero_cpu_since is not None
+                        and (now - zero_cpu_since) >= STALL_CPU_IDLE_SEC
+                    )
+                    hard_stalled = idle_sec >= STALL_HARD_TIMEOUT_SEC
+                    if cpu_deadlocked or hard_stalled:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        raise RuntimeError(
+                            '[E_IMARIS_STALLED] 检测到 Imaris 无响应或发生死锁（连续 %.0f 秒无进展），将自动重启 Imaris 并重试当前视野'
+                            % idle_sec
+                        )
+                if now - started > 7200 or (stop_time and now - stop_time > 90):
                     proc.terminate()
                     try:
                         proc.wait(timeout=10)
@@ -739,7 +826,7 @@ def set_keep_awake(enable: bool) -> bool:
 _set_keep_awake = set_keep_awake
 
 
-def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None, continue_on_error=False, max_field_retries=1, retry_delay_sec=3.0, live_lock=None):
+def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None, continue_on_error=False, max_field_retries=1, retry_delay_sec=3.0, live_lock=None, recycle_session=None):
     path = Path(manifest_path).resolve()
     folder = path.parent
     manifest = json.loads(path.read_text(encoding='utf-8'))
@@ -758,6 +845,7 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
     else:
         pending_repairs = set(state.get('repaired_fields') or ())
     replace_deliveries = set(state.get('replace_delivery_fields') or state.get('repaired_fields') or ())
+    fields_since_recycle = 0
     try:
         for item in state['fields']:
             if _is_stop_requested(folder, stop_event):
@@ -766,6 +854,20 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
             state['resources'] = snap
             resources.append_log(folder, snap)
             problems = resources.violations(snap, state['policy'])
+            if item.get('status') != 'complete' and recycle_session is not None and float(snap.get('imaris_ram_gb') or 0.0) > 0.1:
+                pre_reasons = resources.should_recycle(snap, state['policy'], fields_since_recycle)
+                for msg in problems:
+                    if ('内存' in msg) and msg not in pre_reasons:
+                        pre_reasons.append(msg)
+                if pre_reasons:
+                    _live_update(live, live_lock, stage='正在自动重启 Imaris 释放内存（%s）...' % pre_reasons[0])
+                    recycle_session(reason='；'.join(pre_reasons), force_kill=False)
+                    fields_since_recycle = 0
+                    snap = resources.sample(full=True)
+                    state['resources'] = snap
+                    resources.append_log(folder, snap)
+                    _live_update(live, live_lock, resources=snap)
+                    problems = resources.violations(snap, state['policy'])
             if problems:
                 state['resource_stop_reason'] = problems
                 raise RuntimeError('；'.join(problems))
@@ -780,13 +882,38 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
                 if not src_path.is_file() or core.sha256(src_path) != expected_src_sha:
                     raise ValueError('[E_SOURCE_CHANGED] 源文件内容与冻结指纹不一致，已阻止继续执行：%s' % item['image'])
             if item['status'] == 'complete' and child.exists() and item['id'] not in pending_repairs:
-                child_obj = json.loads(child.read_text(encoding='utf-8'))
-                has_conv = all(r.get('converted_source') and Path(r['converted_source']).is_file() for r in child_obj.get('approved', []))
-                if has_conv:
-                    verify(child, update_latest=False)
-                else:
-                    import completion_recovery
-                    completion_recovery.verify_single_field_job(job, child)
+                try:
+                    child_obj = json.loads(child.read_text(encoding='utf-8'))
+                    has_conv = all(r.get('converted_source') and Path(r['converted_source']).is_file() for r in child_obj.get('approved', []))
+                    if has_conv:
+                        verify(child, update_latest=False)
+                    else:
+                        import completion_recovery
+                        completion_recovery.verify_single_field_job(job, child)
+                except (OSError, ValueError, KeyError, TypeError) as verify_exc:
+                    update(folder, state, item, 'needs_repair', error=str(verify_exc))
+                    core.atomic_json(
+                        folder / 'repair_state.json',
+                        {
+                            'status': 'needs_repair',
+                            'error': str(verify_exc),
+                            'damaged_fields': [{
+                                'id': item['id'],
+                                'source': item['source'],
+                                'image': item.get('image', ''),
+                                'error': str(verify_exc),
+                            }],
+                            'repairable': True,
+                            'delivery_only': False,
+                            'damaged_deliveries': [],
+                        },
+                    )
+                    try:
+                        import analysis_manager
+                        analysis_manager._invalidate_history_cache()
+                    except Exception:
+                        pass
+                    raise
                 update(folder, state, item, reused=True)
                 deferred_cleanup(folder, state)
                 continue
@@ -916,6 +1043,13 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
                                 ),
                             )
                             update(folder, state, item, 'retrying', error=str(field_exc))
+                            if recycle_session is not None:
+                                try:
+                                    recycle_session(reason=str(field_exc), force_kill=True)
+                                except Exception:
+                                    pass
+                                fields_since_recycle = 0
+                            _cleanup_retry_scratch(job)
                             wait_end = time.monotonic() + max(0.0, float(retry_delay_sec))
                             while time.monotonic() < wait_end:
                                 if _is_stop_requested(folder, stop_event):
@@ -942,6 +1076,20 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
                 state['repaired_fields'] = sorted(pending_repairs)
             update(folder, state, item, 'complete', cleanup=cleanup, verified_at=core.now(), manifest=str(child), error=None)
             deferred_cleanup(folder, state)
+            if not item.get('reused'):
+                fields_since_recycle += 1
+            if recycle_session is not None and any(it.get('status') != 'complete' for it in state['fields']):
+                post_snap = resources.sample(full=False)
+                rec_reasons = resources.should_recycle(post_snap, state['policy'], fields_since_recycle)
+                if rec_reasons:
+                    _live_update(live, live_lock, stage='已完成 %s，正在自动重启 Imaris 释放内存（%s）...' % (item['image'], rec_reasons[0]))
+                    recycle_session(reason='；'.join(rec_reasons), force_kill=False)
+                    fields_since_recycle = 0
+                    after_snap = resources.sample(full=True)
+                    state['resources'] = after_snap
+                    resources.append_log(folder, after_snap)
+                    _live_update(live, live_lock, resources=after_snap)
+                    update(folder, state)
 
         if failed_items:
             ok_count = sum(1 for it in state['fields'] if it.get('status') == 'complete')

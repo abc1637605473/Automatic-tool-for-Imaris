@@ -40,6 +40,13 @@ def write(path, value):
     local_env.atomic_write_json(p, value)
 
 
+def heartbeat(out, kind, **values):
+    if out is None:
+        return
+    row = {'utc': datetime.datetime.utcnow().isoformat() + 'Z', 'event': kind, **values}
+    write(Path(out) / 'progress.json', row)
+
+
 def event(out, kind, **values):
     row = {'utc': datetime.datetime.utcnow().isoformat() + 'Z', 'event': kind, **values}
     with (out / 'events.jsonl').open('a', encoding='utf-8') as f:
@@ -132,14 +139,54 @@ def bind_app(lib, app_id):
     return app
 
 
-def _reset_idle_scene(app):
+def _detach_idle_file(app):
+    idle_dir = ROOT / 'runtime' / 'temp'
+    idle_dir.mkdir(parents=True, exist_ok=True)
+    idle_path = idle_dir / ('batch_idle_' + uuid.uuid4().hex[:6] + '.ims')
+    app.FileSave(native(idle_path), '')
+    end = time.time() + 15
+    while time.time() < end:
+        if idle_path.exists() and idle_path.stat().st_size > 1000:
+            if not hasattr(app, 'GetCurrentFileName'):
+                break
+            cur = app.GetCurrentFileName()
+            if cur:
+                try:
+                    if os.path.samefile(cur, str(idle_path)):
+                        break
+                except OSError:
+                    pass
+        time.sleep(0.2)
+    else:
+        raise RuntimeError('[E_XT_RELEASE_FAILED] 无法将 Imaris 当前活动文件切换至临时空闲文件，已阻止继续释放')
+    idle_resolved = idle_path.resolve()
+    for old in idle_dir.glob('batch_idle_*.ims'):
+        try:
+            if old.resolve() != idle_resolved:
+                old.unlink()
+        except OSError:
+            pass
+    return str(idle_path)
+
+
+def _reset_idle_scene(app, detach_file=False):
     factory = app.GetFactory()
-    empty = factory.CreateDataContainer()
-    empty.SetName('Batch idle')
     small = factory.CreateDataSet()
     small.Create(Imaris.tType.eTypeUInt16, 2, 2, 2, 1, 1)
-    app.SetSurpassScene(empty)
+    small.SetExtendMinX(0.0)
+    small.SetExtendMaxX(2.0)
+    small.SetExtendMinY(0.0)
+    small.SetExtendMaxY(2.0)
+    small.SetExtendMinZ(0.0)
+    small.SetExtendMaxZ(2.0)
+    small.SetDataVolumeAs1DArrayShorts([0, 0, 0, 0, 0, 0, 0, 0], 0, 0)
     app.SetDataSet(small)
+    empty = factory.CreateDataContainer()
+    empty.SetName('Batch idle')
+    app.SetSurpassScene(empty)
+    if detach_file or hasattr(app, 'FileSave'):
+        return _detach_idle_file(app)
+    return None
 
 
 def click(session, point):
@@ -224,11 +271,13 @@ def unify(app, s, out, session, allow_preflight=False):
     click(session, session['edit'])
     time.sleep(0.25)
     click(session, session['unify'])
+    heartbeat(out, 'UNIFY_CLICKED', surface=s.GetName(), pieces_before=pieces)
     end = time.time() + 45
     while time.time() < end:
         if app.GetCurrentFileName() != current_file:
             raise RuntimeError('[E_UNIFY_FILE_CHANGED] 执行 Unify 期间 Imaris 当前打开文件发生变化')
         if s.GetNumberOfSurfaces() == 1:
+            time.sleep(0.25)
             event(
                 out,
                 'NATIVE_UNIFY_API_VERIFIED',
@@ -297,7 +346,7 @@ def detect(app, name, channel, threshold, smooth, roi):
     return s
 
 
-def mask(app, s, source, target, name):
+def mask(app, s, source, target, name, out=None):
     """Z-slice streaming mask to stay well within 8 GB RAM on lab PCs."""
     ds = app.GetDataSet()
     kind = str(ds.GetType())
@@ -308,22 +357,29 @@ def mask(app, s, source, target, name):
     sx, sy, sz = dimensions(ds)
     has_obj = s.GetNumberOfSurfaces() > 0
     m = None
-    if has_obj:
-        ext = [getattr(ds, 'GetExtend' + b + a)() for b in ('Min', 'Max') for a in 'XYZ']
-        m = s.GetMask(*(ext + [sx, sy, sz, 0]))
-    get_sub = getattr(ds, 'GetDataSubVolumeAs1DArray' + get_type)
-    set_sub = getattr(ds, 'SetDataSubVolumeAs1DArray' + set_type)
-    zero_slice = bytes(sx * sy) if kind == 'eTypeUInt8' else [0] * (sx * sy)
-    for z in range(sz):
-        if not has_obj:
-            set_sub(zero_slice, 0, 0, z, target - 1, 0, sx, sy, 1)
-            continue
-        raw_z = get_sub(0, 0, z, source - 1, 0, sx, sy, 1)
-        mv_z = m.GetDataSubVolumeAs1DArrayBytes(0, 0, z, 0, 0, sx, sy, 1)
-        vals_z = [v if (mv_z[i] if isinstance(mv_z[i], int) else ord(mv_z[i])) else 0 for i, v in enumerate(raw_z)]
-        if kind == 'eTypeUInt8':
-            vals_z = bytes((v if isinstance(v, int) else ord(v)) for v in vals_z)
-        set_sub(vals_z, 0, 0, z, target - 1, 0, sx, sy, 1)
+    try:
+        if has_obj:
+            time.sleep(0.05)
+            ext = [getattr(ds, 'GetExtend' + b + a)() for b in ('Min', 'Max') for a in 'XYZ']
+            m = s.GetMask(*(ext + [sx, sy, sz, 0]))
+        get_sub = getattr(ds, 'GetDataSubVolumeAs1DArray' + get_type)
+        set_sub = getattr(ds, 'SetDataSubVolumeAs1DArray' + set_type)
+        zero_slice = bytes(sx * sy) if kind == 'eTypeUInt8' else [0] * (sx * sy)
+        heartbeat(out, 'STAGE_MASK_START', name=name, slices=sz)
+        for z in range(sz):
+            if not has_obj:
+                set_sub(zero_slice, 0, 0, z, target - 1, 0, sx, sy, 1)
+                heartbeat(out, 'STAGE_MASK_SLICE', name=name, z=z + 1, slices=sz)
+                continue
+            raw_z = get_sub(0, 0, z, source - 1, 0, sx, sy, 1)
+            mv_z = m.GetDataSubVolumeAs1DArrayBytes(0, 0, z, 0, 0, sx, sy, 1)
+            vals_z = [v if (mv_z[i] if isinstance(mv_z[i], int) else ord(mv_z[i])) else 0 for i, v in enumerate(raw_z)]
+            if kind == 'eTypeUInt8':
+                vals_z = bytes((v if isinstance(v, int) else ord(v)) for v in vals_z)
+            set_sub(vals_z, 0, 0, z, target - 1, 0, sx, sy, 1)
+            heartbeat(out, 'STAGE_MASK_SLICE', name=name, z=z + 1, slices=sz)
+    finally:
+        m = None
     ds.SetChannelName(target - 1, name)
     app.SetChannelVisibility(target - 1, False)
 
@@ -332,10 +388,11 @@ def prefix(row):
     return 'MR_' + row['candidate_id']
 
 
-def initialize(app, rows, fd):
+def initialize(app, rows, fd, out=None):
     row = rows[0]
     metadata = row['native_metadata']
     c = len(metadata['channels'])
+    heartbeat(out, 'FIELD_OPENING', source=row['converted_source'])
     open_data(app, row['converted_source'], metadata, c)
     save(app, fd / ('imported_' + uuid.uuid4().hex[:6] + '.ims'))
     ds = app.GetDataSet()
@@ -346,6 +403,9 @@ def initialize(app, rows, fd):
     for k, r in enumerate(rows):
         ds.SetChannelName(c + 2 * k, prefix(r) + '_CD68_in_cell')
         ds.SetChannelName(c + 2 * k + 1, prefix(r) + '_target_in_compartment')
+    heartbeat(out, 'FIELD_INITIALIZED', channels=c + 2 * len(rows))
+    ds = None
+    clone = None
     return c
 
 
@@ -372,8 +432,8 @@ def _build_calibration_scene(app):
             for x in range(20, 26):
                 vol[z * sx * sy + y * sx + x] = 3000
     ds.SetDataVolumeAs1DArrayShorts(vol, 0, 0)
-    app.SetSurpassScene(scene)
     app.SetDataSet(ds)
+    app.SetSurpassScene(scene)
     s = app.GetImageProcessing().DetectSurfaces(app.GetDataSet(), [[0, 0, 0, 0, sx - 1, sy - 1, sz - 1, 0]], 0, 0.2, 0, False, 1000.0, '')
     s.SetName('CAL_UNIFY_TEST')
     app.GetSurpassScene().AddChild(s, -1)
@@ -387,7 +447,7 @@ def _build_calibration_scene(app):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['inspect', 'xt-check', 'cal-prepare', 'cal-test-unify', 'prepare', 'unify-preflight', 'run', 'release'])
+    parser.add_argument('mode', choices=['inspect', 'xt-check', 'cal-prepare', 'cal-test-unify', 'prepare', 'unify-preflight', 'run', 'release', 'quit'])
     parser.add_argument('--manifest')
     parser.add_argument('--app-id', type=int, default=0)
     parser.add_argument('--edit', nargs=2, type=int)
@@ -428,10 +488,43 @@ def main():
             print(json.dumps(items, ensure_ascii=True), flush=True)
             return
 
+        if args.mode == 'quit':
+            app = None
+            try:
+                app = lib.GetApplication(args.app_id)
+            except Exception:
+                app = None
+            if not app:
+                print(json.dumps({'quit': False, 'reason': 'no_app'}, ensure_ascii=True), flush=True)
+                return
+            try:
+                cur_ds = app.GetDataSet()
+                cur_file = app.GetCurrentFileName() if hasattr(app, 'GetCurrentFileName') else ''
+                already_idle = (
+                    cur_ds is not None
+                    and dimensions(cur_ds) == [2, 2, 2]
+                    and bool(cur_file)
+                    and Path(cur_file).name.startswith('batch_idle_')
+                )
+            except Exception:
+                already_idle = False
+            if not already_idle:
+                try:
+                    _reset_idle_scene(app, detach_file=True)
+                except Exception:
+                    pass
+            try:
+                app.Quit()
+            except Exception:
+                pass
+            print(json.dumps({'quit': True}, ensure_ascii=True), flush=True)
+            return
+
         app = bind_app(lib, args.app_id)
         if args.mode == 'xt-check':
-            _reset_idle_scene(app)
-            ds = app.GetDataSet()
+            factory = app.GetFactory()
+            ds = factory.CreateDataSet()
+            ds.Create(Imaris.tType.eTypeUInt16, 2, 2, 2, 1, 1)
             ds.SetExtendMinX(0.0)
             ds.SetExtendMaxX(2.0)
             ds.SetExtendMinY(0.0)
@@ -439,7 +532,8 @@ def main():
             ds.SetExtendMinZ(0.0)
             ds.SetExtendMaxZ(2.0)
             ds.SetDataVolumeAs1DArrayShorts([0, 0, 0, 0, 0, 0, 0, 2500], 0, 0)
-            s = app.GetImageProcessing().DetectSurfaces(ds, [[0, 0, 0, 0, 1, 1, 1, 0]], 0, 0.2, 0, False, 1000.0, '')
+            app.SetDataSet(ds)
+            s = app.GetImageProcessing().DetectSurfaces(app.GetDataSet(), [[0, 0, 0, 0, 1, 1, 1, 0]], 0, 0.2, 0, False, 1000.0, '')
             if s is None:
                 raise RuntimeError('[E_XT_LICENSE] DetectSurfaces 返回空值，请检查本机 ImarisXT 模块授权是否有效')
             _reset_idle_scene(app)
@@ -487,10 +581,25 @@ def main():
             active = app.GetCurrentFileName()
             if not active or not any(os.path.samefile(active, f) for f in finals):
                 raise ValueError('[E_XT_RELEASE_MISMATCH] 拒绝释放未保存或非当前任务的数据集')
-            _reset_idle_scene(app)
+            idle_file = _reset_idle_scene(app, detach_file=True)
             if dimensions(app.GetDataSet()) != [2, 2, 2]:
                 raise RuntimeError('[E_XT_RELEASE_FAILED] 无法确认 Imaris 已释放当前数据集')
-            write(out / 'released.json', {'dataset_released': True, 'saved_file': active, 'replacement_size_xyz': [2, 2, 2]})
+            after_file = app.GetCurrentFileName()
+            if after_file:
+                try:
+                    if os.path.samefile(after_file, active):
+                        raise RuntimeError('[E_XT_RELEASE_FAILED] Imaris 当前活动路径仍指向已保存结果文件，拒绝确认释放')
+                except OSError:
+                    pass
+            write(
+                out / 'released.json',
+                {
+                    'dataset_released': True,
+                    'saved_file': active,
+                    'detached_to': after_file or idle_file,
+                    'replacement_size_xyz': [2, 2, 2],
+                },
+            )
             event(out, 'DATASET_RELEASED', size_xyz=[2, 2, 2])
             return
 
@@ -562,9 +671,24 @@ def main():
                 preflight = out / 'preflight.json'
                 p = json.loads(preflight.read_text(encoding='utf-8')) if preflight.exists() else None
                 if p and p['field_path'] == source and p['manifest_sha256'] == signature:
-                    open_data(app, p['checkpoint'], rows[0]['native_metadata'], c + 2 * len(rows))
+                    expected_c = c + 2 * len(rows)
+                    already_open = False
+                    try:
+                        cur_ds = app.GetDataSet()
+                        cur_file = app.GetCurrentFileName() if hasattr(app, 'GetCurrentFileName') else ''
+                        already_open = (
+                            cur_ds is not None
+                            and bool(cur_file)
+                            and os.path.samefile(cur_file, p['checkpoint'])
+                            and dimensions(cur_ds) == rows[0]['native_metadata']['size_xyz']
+                            and cur_ds.GetSizeC() == expected_c
+                        )
+                    except Exception:
+                        already_open = False
+                    if not already_open:
+                        open_data(app, p['checkpoint'], rows[0]['native_metadata'], expected_c)
                 else:
-                    initialize(app, rows, fd)
+                    initialize(app, rows, fd, out=out)
                 results = []
                 for k, r in enumerate(rows):
                     stem = prefix(r)
@@ -581,16 +705,18 @@ def main():
                         if (out / 'STOP_REQUESTED').exists():
                             raise InterruptedError('[E_SAFE_STOP] 已在安全检查点边界暂停执行')
                         name = stem + '_' + stage
+                        heartbeat(out, 'STAGE_DETECT', roi=r['candidate_id'], stage=stage)
                         s = detect(app, name, ch, threshold, smooth, roi)
                         pieces = unify(app, s, out, session)
+                        heartbeat(out, 'STAGE_MEASURE', roi=r['candidate_id'], stage=stage)
                         value = measure(s, app)
                         value.update(source_channel=ch, threshold=threshold, smooth_um=smooth, pieces_before_unify=pieces)
                         stages[stage] = value
                         names[stage] = name
                         if stage == 'cell':
-                            mask(app, s, roles['compartment']['channel'], c + 2 * k + 1, stem + '_CD68_in_cell')
+                            mask(app, s, roles['compartment']['channel'], c + 2 * k + 1, stem + '_CD68_in_cell', out=out)
                         if stage == 'compartment':
-                            mask(app, s, roles['target']['channel'], c + 2 * k + 2, stem + '_target_in_compartment')
+                            mask(app, s, roles['target']['channel'], c + 2 * k + 2, stem + '_target_in_compartment', out=out)
                         event(out, 'STAGE_MEASURED', source=source, roi=r['candidate_id'], stage=stage, **value)
                     num = stages['engulfed']['volume_um3']
                     den = stages['total']['volume_um3']
@@ -610,6 +736,7 @@ def main():
                     app.SetChannelVisibility(i, i in [roles['cell']['channel'] - 1, roles['target']['channel'] - 1])
                 stem_safe = re.sub(r'[^A-Za-z0-9._-]+', '_', Path(rows[0].get('image', 'field')).stem).strip('._-')[:48] or 'field'
                 final = fd / ('%s_result_%s.ims' % (stem_safe, uuid.uuid4().hex[:4]))
+                heartbeat(out, 'FIELD_SAVING', final_ims=str(final))
                 save(app, final)
                 write(fd / 'field_pending_verification.json', {'manifest_sha256': signature, 'final_ims': str(final), 'results': results})
                 completed.extend(results)

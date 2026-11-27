@@ -25,7 +25,20 @@ foreach ($item in $items) {
         if (-not (Test-Path -LiteralPath $item.Key)) {
             New-Item -Path $item.Key -Force | Out-Null
         }
-        Set-ItemProperty -LiteralPath $item.Key -Name $item.Name -Value $item.Value
+        if ($item.Kind -in @('String', 'ExpandString')) {
+            Set-ItemProperty -LiteralPath $item.Key -Name $item.Name -Value ([string]$item.Value) -Type $item.Kind
+        } elseif ($item.Kind -in @('DWord', 'QWord')) {
+            Set-ItemProperty -LiteralPath $item.Key -Name $item.Name -Value ([int64]$item.Value) -Type $item.Kind
+        } else {
+            Set-ItemProperty -LiteralPath $item.Key -Name $item.Name -Value $item.Value
+        }
     }
 }
-Write-Output '已将 Imaris 10.1 缓存与临时目录注册表恢复为使用本工具前的原始设置。'
+$pyModern = Join-Path $imarisWorkspace 'runtime\python313\python.exe'
+if (-not (Test-Path -LiteralPath $pyModern)) {
+    try { $pyModern = ([string](& py -3.13 -c 'import sys; print(sys.executable)' 2>$null)).Trim() } catch { $pyModern = '' }
+}
+if ($pyModern -and (Test-Path -LiteralPath $pyModern)) {
+    try { $null = & $pyModern -B -X utf8 (Join-Path $imarisWorkspace 'engine\native_paths.py') --release } catch { }
+}
+Write-Output '已将 Imaris 10.1 缓存、内存与临时目录注册表恢复为使用本工具前的原始设置。'

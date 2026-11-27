@@ -206,8 +206,18 @@ def verify(path, allow_incomplete=False, update_latest=True):
                 with h5py.File(source, 'r') as a, h5py.File(final, 'r') as b:
                     for channel in range(n_ch):
                         key = 'DataSet/ResolutionLevel 0/TimePoint 0/Channel %d/Data' % channel
+                        if key not in b:
+                            raise ValueError(
+                                '[E_VERIFY_RAW_CHANNEL] 原始图像通道 %d 在结果 IMS 中缺失（可能文件被外部或 Imaris 误保存覆盖）：%s'
+                                % (channel + 1, final.name)
+                            )
                         ds_a = a[key]
                         ds_b = b[key]
+                        if len(ds_b.shape) < 3 or ds_b.shape[0] < z or ds_b.shape[1] < y or ds_b.shape[2] < x:
+                            raise ValueError(
+                                '[E_VERIFY_RAW_CHANNEL] 原始图像通道 %d 尺寸不匹配（预期至少 %dx%dx%d，实际 %s，可能结果 IMS 被外部或 Imaris 误保存覆盖）：%s'
+                                % (channel + 1, z, y, x, tuple(ds_b.shape), final.name)
+                            )
                         for zi in range(z):
                             if not np.array_equal(ds_a[zi, :y, :x], ds_b[zi, :y, :x]):
                                 raise ValueError('[E_VERIFY_RAW_CHANNEL] 原始图像通道 %d 体素内容发生改变，核验失败' % (channel + 1))
