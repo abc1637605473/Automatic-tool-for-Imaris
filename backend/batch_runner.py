@@ -609,7 +609,15 @@ def _cleanup_retry_scratch(job):
             (job / name).unlink(missing_ok=True)
         except OSError:
             pass
-    for pattern in ('pf_*.ims', 'native_preflight_*.ims', '*/native_preflight_*.ims', '*/field_pending_verification.json'):
+    for pattern in (
+        'pf_*.ims',
+        'native_preflight_*.ims',
+        'failure_checkpoint_*.ims',
+        '*/native_preflight_*.ims',
+        '*/failure_checkpoint_*.ims',
+        '*/*_result_*.ims',
+        '*/field_pending_verification.json',
+    ):
         for p in job.glob(pattern):
             try:
                 p.unlink(missing_ok=True)
@@ -717,8 +725,8 @@ def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None)
         raise RuntimeError('[E_WORKER_EXIT] Imaris 当前视野执行停止，详见 ' + str(job / 'worker.log'))
 
 
-def export_readable_ims(folder, state, expected_files=None, replace_field_ids=None, quarantine_conflicts=False):
-    """Link/copy each field's final verified .ims under outputs/<project>_<run>/Imaris结果文件/<原文件名>.ims."""
+def export_readable_ims(folder, state, expected_files=None, replace_field_ids=None, quarantine_conflicts=False, move_master=False, moved_out=None):
+    """Link/copy (or move when move_master=True) each field's final verified .ims under outputs/<project>_<run>/Imaris结果文件/<原文件名>.ims."""
     from excel_delivery import output_dir_for_run
     out_dir = output_dir_for_run(folder)
     is_routed = bool(state.get('output_batch')) or out_dir.name == 'delivery'
@@ -726,6 +734,7 @@ def export_readable_ims(folder, state, expected_files=None, replace_field_ids=No
         out_dir = core.ROOT / 'outputs' / out_dir.name
     out_dir = out_dir / 'Imaris结果文件'
     out_dir.mkdir(parents=True, exist_ok=True)
+    batch_field_jobs = (Path(folder).resolve() / 'field_jobs').resolve()
     used = set()
     exported = []
     existing_links = []
@@ -737,14 +746,19 @@ def export_readable_ims(folder, state, expected_files=None, replace_field_ids=No
         if not vfile.is_file():
             raise ValueError('缺少视野 %s 的 IMS 核验摘要' % item['id'])
         try:
-            final_src = Path(json.loads(vfile.read_text(encoding='utf-8'))['fields'][0]['final_ims'])
-            records = [json.loads(p.read_text(encoding='utf-8')) for p in job.glob('*/field_verified.json')]
-            matches = [r for r in records if Path(r['final_ims']).resolve() == final_src.resolve()
-                       and r.get('saved_parameters_verified') is True
-                       and r.get('raw_channels_unchanged') is True]
-            if len(matches) != 1 or not matches[0].get('final_sha256'):
+            vf_data = json.loads(vfile.read_text(encoding='utf-8'))
+            final_src = Path(vf_data['fields'][0]['final_ims'])
+            rec_pairs = [(p, json.loads(p.read_text(encoding='utf-8'))) for p in job.glob('*/field_verified.json')]
+            matches = [
+                (p, r) for p, r in rec_pairs
+                if Path(r['final_ims']).resolve() == final_src.resolve()
+                and r.get('saved_parameters_verified') is True
+                and r.get('raw_channels_unchanged') is True
+            ]
+            if len(matches) != 1 or not matches[0][1].get('final_sha256'):
                 raise ValueError('缺少唯一的 IMS 核验指纹')
-            expected_hash = matches[0]['final_sha256']
+            match_rec_path, match_rec = matches[0]
+            expected_hash = match_rec['final_sha256']
             if core.sha256(final_src) != expected_hash:
                 raise ValueError('已核验的 IMS 文件已变化')
         except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
@@ -771,7 +785,7 @@ def export_readable_ims(folder, state, expected_files=None, replace_field_ids=No
                     need_write = True
                 else:
                     raise ValueError('交付位置已有不同内容的文件，已保留：%s' % dst)
-            elif dst.samefile(final_src):
+            elif dst.samefile(final_src) and dst.resolve() != final_src.resolve():
                 existing_links.append(str(dst))
         else:
             need_write = True
@@ -790,6 +804,49 @@ def export_readable_ims(folder, state, expected_files=None, replace_field_ids=No
                     temp.rename(dst)
             finally:
                 temp.unlink(missing_ok=True)
+        if move_master:
+            try:
+                final_resolved = final_src.resolve()
+                dst_resolved = dst.resolve()
+                can_move = (
+                    final_resolved.is_relative_to(batch_field_jobs)
+                    and not final_src.is_symlink()
+                    and dst_resolved != final_resolved
+                    and dst.is_file()
+                    and core.sha256(dst) == expected_hash
+                )
+            except OSError:
+                can_move = False
+            if can_move:
+                match_rec['final_ims'] = str(dst)
+                core.atomic_json(match_rec_path, match_rec)
+                pend_path = match_rec_path.parent / 'field_pending_verification.json'
+                if pend_path.is_file():
+                    try:
+                        pend_obj = json.loads(pend_path.read_text(encoding='utf-8'))
+                        if isinstance(pend_obj, dict):
+                            pend_obj['final_ims'] = str(dst)
+                            core.atomic_json(pend_path, pend_obj)
+                    except (OSError, ValueError, TypeError):
+                        pass
+                sm_path = match_rec_path.parent / 'saved_metadata.json'
+                if sm_path.is_file():
+                    try:
+                        sm_obj = json.loads(sm_path.read_text(encoding='utf-8'))
+                        if isinstance(sm_obj, dict):
+                            sm_obj['image'] = str(dst)
+                            core.atomic_json(sm_path, sm_obj)
+                    except (OSError, ValueError, TypeError):
+                        pass
+                vf_data['fields'][0]['final_ims'] = str(dst)
+                core.atomic_json(vfile, vf_data)
+                if moved_out is not None:
+                    moved_out[str(final_resolved)] = str(dst)
+                try:
+                    if final_src.is_file() and resources.exclusive_available(final_src):
+                        final_src.unlink(missing_ok=True)
+                except OSError:
+                    pass
         exported.append(str(dst))
     if expected_files is not None and {Path(p).absolute() for p in exported} != expected_files:
         raise ValueError('IMS 交付清单未覆盖全部已记录的文件')
@@ -1117,7 +1174,20 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
             from excel_delivery import export_workbook
             workbook = export_workbook(folder)
             verification['workbook'] = str(workbook)
-            verification['readable_ims'] = export_readable_ims(folder, state, replace_field_ids=replace_deliveries or None)
+            moved_finals = {}
+            verification['readable_ims'] = export_readable_ims(
+                folder,
+                state,
+                replace_field_ids=replace_deliveries or None,
+                move_master=bool(state['policy'].get('cleanup_intermediates', True)),
+                moved_out=moved_finals,
+            )
+            if moved_finals:
+                for f_meta in verification.get('fields', []):
+                    if isinstance(f_meta, dict) and f_meta.get('final_ims'):
+                        old_key = str(Path(f_meta['final_ims']).resolve())
+                        if old_key in moved_finals:
+                            f_meta['final_ims'] = moved_finals[old_key]
             core.atomic_json(folder / 'final_verified.json', verification)
         state['status'] = 'complete'
         state['keep_awake_active'] = False

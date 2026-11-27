@@ -896,7 +896,8 @@ def _delivery(folder, verification, state, results=None, repair_delivery=False, 
             info = path.stat()
             return info.st_dev, info.st_ino
         final_ids = {identity(final) for final in finals}
-        linked = [str(path) for path in paths if identity(path) in final_ids]
+        final_resolved = {final.resolve() for final in finals}
+        linked = [str(path) for path in paths if identity(path) in final_ids and path.resolve() not in final_resolved]
     workbook = verification.get('workbook')
     if workbook is not None:
         from excel_delivery import output_dir_for_run

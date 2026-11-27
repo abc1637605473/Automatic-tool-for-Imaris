@@ -473,6 +473,185 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
                 res = subprocess.run(['powershell.exe', '-NoProfile', '-Command', ps_cmd], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 self.assertEqual(res.returncode, 0, res.stdout.decode('utf-8', 'replace'))
 
+    def test_resources_cleanup_removes_per_field_converted_sources_and_orphan_results(self):
+        import core
+        import resources
+
+        data_dir = self.tmp / 'data'
+        conv_sub = data_dir / 'converted_sources' / 'fid1'
+        conv_sub.mkdir(parents=True)
+        conv_ims = conv_sub / 'sample_src_1234.ims'
+        conv_ims.write_bytes(b'c' * 4096)
+        conv_meta = conv_sub / 'verified.json'
+        conv_meta.write_text('{}', encoding='utf-8')
+        raw_outside = self.tmp / 'raw_outside.ims'
+        raw_outside.write_bytes(b'r' * 1024)
+
+        job = data_dir / 'runs' / 'r1' / 'field_jobs' / 'fid1'
+        field_dir = job / 'field'
+        field_dir.mkdir(parents=True)
+        keep_res = field_dir / 'sample_result_keep.ims'
+        keep_res.write_bytes(b'k' * 2048)
+        orphan_res = field_dir / 'sample_result_old1.ims'
+        orphan_res.write_bytes(b'o' * 2048)
+        fail_ckpt = field_dir / 'failure_checkpoint_9999.ims'
+        fail_ckpt.write_bytes(b'f' * 1024)
+        (field_dir / 'field_verified.json').write_text(json.dumps({'final_ims': str(keep_res)}), encoding='utf-8')
+        (job / 'execution_manifest.json').write_text(json.dumps({
+            'approved': [
+                {'converted_source': str(conv_ims)},
+                {'converted_source': str(raw_outside)},
+            ]
+        }), encoding='utf-8')
+
+        with patch.object(core, 'ROOT', self.tmp), patch.object(core, 'DATA', data_dir):
+            out = resources.cleanup(job, 'a' * 64, True, enabled=True)
+
+        self.assertFalse(conv_ims.exists())
+        self.assertFalse(conv_meta.exists())
+        self.assertFalse(conv_sub.exists())
+        self.assertFalse(orphan_res.exists())
+        self.assertFalse(fail_ckpt.exists())
+        self.assertTrue(keep_res.exists())
+        self.assertTrue(raw_outside.exists())
+        self.assertEqual(out['bytes'], 4096 + 2048 + 1024)
+
+    def test_export_readable_ims_move_master_single_copy_and_full_recovery_compat(self):
+        import analysis_manager
+        import batch_runner
+        import completion_recovery
+        import core
+        from engine import verify_run
+
+        data_dir = self.tmp / 'data'
+        run_dir = data_dir / 'runs' / '20261128_000001_move'
+        job = run_dir / 'field_jobs' / 'fid1'
+        field_dir = job / 'field'
+        field_dir.mkdir(parents=True)
+
+        src = self.tmp / 'conv.ims'
+        with h5py.File(src, 'w') as f:
+            im = f.create_group('DataSetInfo/Image')
+            for k, v in {'X': '8', 'Y': '8', 'Z': '2', 'Unit': 'um', 'ExtMin0': '0', 'ExtMax0': '8', 'ExtMin1': '0', 'ExtMax1': '8', 'ExtMin2': '0', 'ExtMax2': '2'}.items():
+                im.attrs[k] = np.array(list(v.encode()), dtype='u1').view('S1')
+            for ci in range(4):
+                f.create_group('DataSetInfo/Channel %d' % ci).attrs['Name'] = ('Ch%d' % ci).encode()
+                f.create_dataset('DataSet/ResolutionLevel 0/TimePoint 0/Channel %d/Data' % ci, data=np.full((2, 8, 8), 100 + ci, dtype=np.uint16))
+
+        master_ims = field_dir / 'E2-M1-1-1_result_aaaa.ims'
+        master_ims.write_bytes(src.read_bytes())
+        expected_sha = core.sha256(master_ims)
+
+        method = copy.deepcopy(core.default_state()['method'])
+        method['roles']['target']['channel'] = 1
+        method['roles']['cell']['channel'] = 2
+        method['roles']['compartment']['channel'] = 3
+        method['confirmed'] = True
+        row = {
+            'key': 'fid1/ROI001', 'id': 'fid1', 'candidate_id': 'ROI001',
+            'image': 'E2-M1-1-1.oib', 'path': str(self.tmp / 'E2-M1-1-1.oib'),
+            'source_sha256': expected_sha, 'group': 'E2', 'mouse_id': 'M1', 'section_id': '1', 'field_id': '1',
+            'roi': [2, 6, 2, 6, 1, 2], 'native_roi': [2, 6, 2, 6, 1, 2],
+            'native_mapping_status': 'same_verified', 'size_xyz': [8, 8, 2],
+            'converted_source': str(src), 'converted_sha256': expected_sha,
+            'native_metadata': {'id': 'field', 'channels': ['C0', 'C1', 'C2', 'C3']},
+            'flags': [],
+        }
+        Path(row['path']).write_bytes(master_ims.read_bytes())
+        child_man = job / 'execution_manifest.json'
+        core.atomic_json(child_man, {'method': method, 'approved': [row], 'summary': {'roi_count': 1, 'field_count': 1, 'pending_rois': 0}})
+        parent_man = run_dir / 'execution_manifest.json'
+        man_payload = {'method': method, 'approved': [row], 'summary': {'roi_count': 1, 'field_count': 1, 'pending_rois': 0}, 'project_name': 'MoveTest'}
+        core.atomic_json(parent_man, man_payload)
+        core.atomic_json(run_dir / 'manifest.json', man_payload)
+        core.atomic_json(run_dir / 'project_snapshot.json', {'project_name': 'MoveTest', 'method': method, 'z_policy': {'range': [1, 2]}, 'fields': [{'id': 'fid1', 'path': row['path'], 'name': row['image'], 'status': 'selected', 'source_sha256': expected_sha, 'sample': {'group': 'E2', 'mouse_id': 'M1', 'section_id': '1', 'field_id': '1'}, 'rois': [{'id': 'ROI001', 'roi': [2, 6, 2, 6, 1, 2], 'decision': 'keep', 'z_confirmed': True}]}]})
+
+        res_entry = {
+            'row': copy.deepcopy(row),
+            'names': {'cell': 'MR_ROI001_cell', 'compartment': 'MR_ROI001_compartment', 'engulfed': 'MR_ROI001_engulfed', 'total': 'MR_ROI001_total'},
+            'stages': {
+                'cell': {'volume_um3': 20.0, 'objects': 1, 'source_channel': 2, 'threshold': 1200, 'smooth_um': 0.2},
+                'compartment': {'volume_um3': 10.0, 'objects': 1, 'source_channel': 5, 'threshold': 1881, 'smooth_um': 0.2},
+                'engulfed': {'volume_um3': 5.0, 'objects': 1, 'source_channel': 6, 'threshold': 1481, 'smooth_um': 0.2},
+                'total': {'volume_um3': 25.0, 'objects': 1, 'source_channel': 1, 'threshold': 1481, 'smooth_um': 0.2},
+            },
+            'engulfed_um3': 5.0, 'total_um3': 25.0, 'percent': 20.0, 'valid': True,
+            'cd68_um3': 10.0, 'iba1_um3': 20.0, 'cd68_iba1_ratio': 0.5,
+            'verified': True, 'source_roi': [2, 6, 2, 6, 1, 2], 'native_roi': [2, 6, 2, 6, 1, 2], 'flags': [], 'invalid_reason': None,
+        }
+        core.atomic_json(field_dir / 'field_verified.json', {
+            'manifest_sha256': core.sha256(child_man), 'final_ims': str(master_ims), 'final_sha256': expected_sha,
+            'saved_parameters_verified': True, 'raw_channels_unchanged': True, 'results': [res_entry],
+        })
+        core.atomic_json(field_dir / 'saved_metadata.json', {'image': str(master_ims), 'surfaces': []})
+        core.atomic_json(job / 'results.json', {'method': method, 'results': [res_entry]})
+        core.atomic_json(job / 'final_verified.json', {'complete': True, 'fields': [{'final_ims': str(master_ims), 'roi_count': 1}]})
+
+        state = {
+            'format': 'field_queue_v1', 'status': 'complete', 'project_name': 'MoveTest',
+            'fields': [{'id': 'fid1', 'source': row['path'], 'image': row['image'], 'roi_count': 1, 'status': 'complete'}],
+            'policy': {'cleanup_intermediates': True},
+        }
+        core.atomic_json(run_dir / 'batch_state.json', state)
+
+        with patch.object(core, 'ROOT', self.tmp), \
+             patch.object(core, 'DATA', data_dir), \
+             patch.object(analysis_manager, 'ROOT', self.tmp), \
+             patch.object(completion_recovery, '_verify_record_against_ims', return_value=None):
+            from excel_delivery import export_workbook
+            verification = batch_runner.combine(parent_man, state)
+            wb = export_workbook(run_dir)
+            verification['workbook'] = str(wb)
+            moved = {}
+            readable = batch_runner.export_readable_ims(run_dir, state, move_master=True, moved_out=moved)
+            verification['readable_ims'] = readable
+            delivered = Path(readable['files'][0])
+            for f_meta in verification['fields']:
+                old_key = str(Path(f_meta['final_ims']).resolve())
+                if old_key in moved:
+                    f_meta['final_ims'] = moved[old_key]
+            core.atomic_json(run_dir / 'final_verified.json', verification)
+
+            self.assertFalse(master_ims.exists())
+            self.assertTrue(delivered.is_file())
+            self.assertEqual(core.sha256(delivered), expected_sha)
+            self.assertEqual(Path(json.loads((field_dir / 'field_verified.json').read_text(encoding='utf-8'))['final_ims']).resolve(), delivered.resolve())
+            self.assertEqual(Path(json.loads((job / 'final_verified.json').read_text(encoding='utf-8'))['fields'][0]['final_ims']).resolve(), delivered.resolve())
+            self.assertTrue(batch_runner._run_delivery_complete(run_dir, verify_hashes=True))
+            recovered, rec_deliv, linked = completion_recovery.ensure_complete({'run_dir': str(run_dir), 'manifest': str(parent_man)}, repair_delivery=False)
+            self.assertFalse(recovered)
+            self.assertFalse(rec_deliv)
+            self.assertEqual(linked, [])
+
+    def test_export_readable_ims_move_master_never_steals_reused_ims_from_other_batch(self):
+        import batch_runner
+        import core
+
+        data_dir = self.tmp / 'data'
+        old_master = data_dir / 'runs' / 'old_run' / 'field_jobs' / 'fid1' / 'field' / 'E2-M1-1-1_result_old1.ims'
+        old_master.parent.mkdir(parents=True)
+        old_master.write_bytes(b'reused-old-ims-bytes')
+        expected_sha = core.sha256(old_master)
+
+        run_dir = data_dir / 'runs' / 'new_run'
+        job = run_dir / 'field_jobs' / 'fid1'
+        field_dir = job / 'field'
+        field_dir.mkdir(parents=True)
+        core.atomic_json(job / 'final_verified.json', {'complete': True, 'fields': [{'final_ims': str(old_master), 'roi_count': 1}]})
+        core.atomic_json(field_dir / 'field_verified.json', {
+            'final_ims': str(old_master), 'final_sha256': expected_sha,
+            'saved_parameters_verified': True, 'raw_channels_unchanged': True, 'results': [],
+        })
+        state = {'project_name': 'ReuseMoveTest', 'fields': [{'id': 'fid1', 'image': 'E2-M1-1-1.oib'}]}
+
+        with patch.object(core, 'ROOT', self.tmp), patch.object(core, 'DATA', data_dir):
+            moved = {}
+            res = batch_runner.export_readable_ims(run_dir, state, move_master=True, moved_out=moved)
+
+        self.assertEqual(moved, {})
+        self.assertTrue(old_master.is_file())
+        self.assertTrue(Path(res['files'][0]).is_file())
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

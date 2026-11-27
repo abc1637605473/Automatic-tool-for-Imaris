@@ -307,21 +307,61 @@ def cleanup(job_dir, source_hash, released, enabled=None, batch_folder=None):
             raise ValueError('[E_CLEANUP_PATH] 清理路径与指定批次不符')
     else:
         allowed_roots = (core.ROOT.resolve(), core.DATA.resolve())
-    if not any(a in root.parents for a in allowed_roots) or not list(root.glob('*/field_verified.json')):
+    verified_files = list(root.glob('*/field_verified.json'))
+    if not any(a in root.parents for a in allowed_roots) or not verified_files:
         raise ValueError('[E_CLEANUP_UNVERIFIED] 仅允许清理工具目录内已通过核验的任务中间文件')
+    keep_finals = set()
+    for vf in verified_files:
+        try:
+            rec = json.loads(vf.read_text(encoding='utf-8'))
+            if isinstance(rec, dict) and isinstance(rec.get('final_ims'), str) and rec['final_ims']:
+                keep_finals.add(Path(rec['final_ims']).resolve())
+        except (OSError, ValueError, TypeError):
+            pass
     candidates = (
         list(root.glob('*/imported_*.ims'))
         + list(root.glob('*/native_preflight_*.ims'))
+        + list(root.glob('*/failure_checkpoint_*.ims'))
+        + list(root.glob('failure_checkpoint_*.ims'))
         + list(root.glob('pf_*.ims'))
     )
+    if keep_finals:
+        for res_ims in root.glob('*/*_result_*.ims'):
+            try:
+                if res_ims.resolve() not in keep_finals:
+                    candidates.append(res_ims)
+            except OSError:
+                pass
     for base in allowed_roots:
         for ext in ('.oib', '.nd2'):
             staged = base / 'inputs' / (source_hash[:20] + ext)
             if staged.exists():
                 candidates.append(staged)
+    conv_roots = [(base / 'converted_sources').resolve() for base in allowed_roots]
+    converted_candidates = set()
+    job_man = root / 'execution_manifest.json'
+    if job_man.is_file():
+        try:
+            jm = json.loads(job_man.read_text(encoding='utf-8'))
+            for row in (jm.get('approved') or ()):
+                if not isinstance(row, dict):
+                    continue
+                cs = row.get('converted_source')
+                if not cs or not isinstance(cs, str):
+                    continue
+                try:
+                    cp = Path(cs).resolve()
+                except OSError:
+                    continue
+                if any(cr in cp.parents for cr in conv_roots):
+                    candidates.append(cp)
+                    converted_candidates.add(cp)
+        except (OSError, ValueError, TypeError):
+            pass
     removed = []
     count = 0
     seen = set()
+    unlinked_conv_dirs = set()
     for p in candidates:
         p = p.resolve()
         key = str(p)
@@ -334,4 +374,21 @@ def cleanup(job_dir, source_hash, released, enabled=None, batch_folder=None):
         p.unlink()
         count += size
         removed.append(str(p))
+        if p in converted_candidates and any(cr == p.parent.parent for cr in conv_roots):
+            unlinked_conv_dirs.add(p.parent)
+    for conv_sub in unlinked_conv_dirs:
+        if not conv_sub.is_dir():
+            continue
+        for meta_name in ('verified.json', 'converter_arguments.json', 'wrapper_arguments.json', 'converter.log'):
+            mp = conv_sub / meta_name
+            try:
+                if mp.is_file() and not mp.is_symlink() and exclusive_available(mp):
+                    mp.unlink()
+            except OSError:
+                pass
+        try:
+            if not any(conv_sub.iterdir()):
+                conv_sub.rmdir()
+        except OSError:
+            pass
     return {'removed': removed, 'bytes': count}
