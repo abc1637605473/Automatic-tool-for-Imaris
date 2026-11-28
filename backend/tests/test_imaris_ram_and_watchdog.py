@@ -650,7 +650,129 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
 
         self.assertEqual(moved, {})
         self.assertTrue(old_master.is_file())
-        self.assertTrue(Path(res['files'][0]).is_file())
+        delivered = Path(res['files'][0])
+        self.assertTrue(delivered.is_file())
+        record = json.loads((field_dir / 'field_verified.json').read_text(encoding='utf-8'))
+        self.assertEqual(Path(record['final_ims']), delivered)
+
+
+
+    def _ims_publication_fixture(self, batch_id, source=None):
+        import core
+
+        folder = self.tmp / 'data' / 'runs' / batch_id
+        job = folder / 'field_jobs' / 'fid1'
+        field = job / 'field'
+        field.mkdir(parents=True)
+        if source is None:
+            source = field / 'sample_result_1234.ims'
+            source.write_bytes(b'original result')
+        verified = {
+            'final_ims': str(source),
+            'final_sha256': core.sha256(source),
+            'saved_parameters_verified': True,
+            'raw_channels_unchanged': True,
+        }
+        summary = {'complete': True, 'fields': [{'final_ims': str(source)}]}
+        core.atomic_json(field / 'field_verified.json', verified)
+        core.atomic_json(field / 'field_pending_verification.json', verified)
+        core.atomic_json(job / 'final_verified.json', summary)
+        core.atomic_json(folder / 'final_verified.json', summary)
+        state = {'fields': [{'id': 'fid1', 'image': 'sample.oib', 'status': 'complete'}]}
+        return folder, job, source, state
+
+    def test_publish_replays_partial_field_and_batch_records(self):
+        import batch_runner
+        import core
+
+        for blocked in ('field_summary', 'batch_summary'):
+            with self.subTest(blocked=blocked):
+                folder, job, source, state = self._ims_publication_fixture(blocked)
+                interrupted = (job if blocked == 'field_summary' else folder) / 'final_verified.json'
+                real_write = core.atomic_json
+
+                def write(path, value):
+                    if path == interrupted:
+                        raise OSError('publication interrupted')
+                    return real_write(path, value)
+
+                with patch.object(core, 'ROOT', self.tmp), patch.object(core, 'DATA', self.tmp / 'data'):
+                    with patch.object(core, 'atomic_json', side_effect=write):
+                        with self.assertRaisesRegex(OSError, 'publication interrupted'):
+                            batch_runner.export_readable_ims(folder, state, move_master=True)
+                    journal = job / batch_runner.IMS_PUBLICATION
+                    self.assertTrue(journal.is_file())
+                    delivered = Path(json.loads(journal.read_text(encoding='utf-8'))['destination'])
+                    self.assertEqual(core.sha256(source), core.sha256(delivered))
+
+                    batch_runner.recover_ims_publications(folder, state)
+                    self.assertFalse(source.exists())
+                    self.assertFalse(journal.exists())
+                    for summary in (folder / 'final_verified.json', job / 'final_verified.json'):
+                        self.assertEqual(json.loads(summary.read_text(encoding='utf-8'))['fields'][0]['final_ims'],
+                                         str(delivered))
+                    for name in ('field_verified.json', 'field_pending_verification.json'):
+                        self.assertEqual(json.loads((job / 'field' / name).read_text(encoding='utf-8'))['final_ims'],
+                                         str(delivered))
+                    self.assertEqual(batch_runner.export_readable_ims(folder, state, move_master=True)['files'],
+                                     [str(delivered)])
+
+    def test_publish_retries_retirement_after_unlock_and_protects_legacy_references(self):
+        import batch_runner
+        import core
+        import resources
+
+        owner, owner_job, source, owner_state = self._ims_publication_fixture('owner')
+        with patch.object(core, 'ROOT', self.tmp), patch.object(core, 'DATA', self.tmp / 'data'):
+            with patch.object(resources, 'exclusive_available', return_value=False):
+                owner_delivery = Path(batch_runner.export_readable_ims(owner, owner_state, move_master=True)['files'][0])
+            owner_journal = owner_job / batch_runner.IMS_PUBLICATION
+            self.assertTrue(source.is_file())
+            self.assertTrue(owner_journal.is_file())
+
+            reader, reader_job, _, reader_state = self._ims_publication_fixture('legacy_reader', source=source)
+            batch_runner.recover_ims_publications(owner, owner_state)
+            self.assertTrue(source.is_file(), 'another batch still refers to the old source')
+            reader_delivery = Path(batch_runner.export_readable_ims(reader, reader_state, move_master=True)['files'][0])
+            self.assertEqual(core.sha256(reader_delivery), core.sha256(owner_delivery))
+            self.assertTrue(source.is_file(), 'the reader must never delete an owner file')
+            batch_runner.recover_ims_publications(owner, owner_state)
+            self.assertFalse(source.exists())
+            self.assertFalse(owner_journal.exists())
+            record = json.loads((reader_job / 'field' / 'field_verified.json').read_text(encoding='utf-8'))
+            self.assertEqual(Path(record['final_ims']), reader_delivery)
+
+    def test_cleanup_preserves_symlink_target_and_attempt_references(self):
+        import batch_runner
+        import core
+        import resources
+
+        folder, job, source, _ = self._ims_publication_fixture('cleanup')
+        leaf = source.parent
+        orphan = leaf / 'sample_result_old.ims'
+        orphan.write_bytes(b'orphan')
+        pending = leaf / 'sample_result_pending.ims'
+        pending.write_bytes(b'pending verification')
+        core.atomic_json(leaf / 'field_pending_verification.json', {'final_ims': str(pending)})
+        target = self.tmp / 'registered_original.ims'
+        target.write_bytes(b'keep')
+        link = leaf / 'sample_result_link.ims'
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest('File symlinks are unavailable')
+        with patch.object(core, 'ROOT', self.tmp), patch.object(core, 'DATA', self.tmp / 'data'):
+            batch_runner._cleanup_retry_scratch(job, enabled=False)
+            self.assertTrue(orphan.is_file())
+            batch_runner._cleanup_retry_scratch(job, enabled=True)
+            self.assertFalse(orphan.exists())
+            orphan.write_bytes(b'orphan')
+            resources.cleanup(job, 'fake-hash', released=True, enabled=True)
+        self.assertFalse(orphan.exists())
+        self.assertTrue(source.is_file())
+        self.assertTrue(pending.is_file())
+        self.assertEqual(target.read_bytes(), b'keep')
+        self.assertTrue(link.is_symlink())
 
 
 if __name__ == '__main__':

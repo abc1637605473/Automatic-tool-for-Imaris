@@ -470,17 +470,24 @@ def update(folder, state, item=None, status=None, **values):
 
 
 def deferred_cleanup(folder, state):
+    if not state['policy']['cleanup_intermediates']:
+        return
     for item in state['fields']:
         job = Path(folder) / 'field_jobs' / item['id']
         if item['status'] != 'complete' or not (job / 'released.json').exists():
             continue
-        released = json.loads((job / 'released.json').read_text(encoding='utf-8')).get('dataset_released', False)
-        m = json.loads((job / 'execution_manifest.json').read_text(encoding='utf-8'))
+        try:
+            released = json.loads((job / 'released.json').read_text(encoding='utf-8'))
+            m = json.loads((job / 'execution_manifest.json').read_text(encoding='utf-8'))
+            if released.get('dataset_released') is not True:
+                continue
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            continue
         result = resources.cleanup(
             job,
             m['approved'][0]['source_sha256'],
-            released,
-            state['policy']['cleanup_intermediates'],
+            True,
+            True,
             batch_folder=state.get('output_batch'),
         )
         previous = item.setdefault('cleanup', {'removed': [], 'bytes': 0})
@@ -602,27 +609,24 @@ def _job_activity_markers(job):
     return tuple(markers)
 
 
-def _cleanup_retry_scratch(job):
-    """Remove uncommitted partial worker checkpoints before retrying a crashed or stalled field."""
+def _cleanup_retry_scratch(job, enabled):
+    """Clear per-attempt markers; keep any IMS that is still referenced."""
     for name in ('preflight.json', 'worker_completed.json', 'released.json', 'progress.json'):
-        try:
-            (job / name).unlink(missing_ok=True)
-        except OSError:
-            pass
-    for pattern in (
-        'pf_*.ims',
-        'native_preflight_*.ims',
-        'failure_checkpoint_*.ims',
-        '*/native_preflight_*.ims',
-        '*/failure_checkpoint_*.ims',
-        '*/*_result_*.ims',
-        '*/field_pending_verification.json',
-    ):
-        for p in job.glob(pattern):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+        resources.remove_scratch(job / name, job)
+    if not enabled:
+        return
+    keep = resources.field_result_references(job)
+    if keep is None:
+        return
+    results = set(job.glob('*/*_result_*.ims')) - keep
+    external = resources.other_batch_result_references(job.parent.parent) if results else set()
+    if external is not None:
+        for path in results - external:
+            resources.remove_scratch(path, job)
+    for pattern in ('pf_*.ims', 'native_preflight_*.ims', '*/native_preflight_*.ims'):
+        for path in job.glob(pattern):
+            if path not in keep:
+                resources.remove_scratch(path, job)
 
 
 def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None):
@@ -725,23 +729,147 @@ def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None)
         raise RuntimeError('[E_WORKER_EXIT] Imaris 当前视野执行停止，详见 ' + str(job / 'worker.log'))
 
 
-def export_readable_ims(folder, state, expected_files=None, replace_field_ids=None, quarantine_conflicts=False, move_master=False, moved_out=None):
-    """Link/copy (or move when move_master=True) each field's final verified .ims under outputs/<project>_<run>/Imaris结果文件/<原文件名>.ims."""
+IMS_PUBLICATION = 'ims_publish_pending.json'
+
+
+def _ims_delivery_dir(folder, state):
     from excel_delivery import output_dir_for_run
-    out_dir = output_dir_for_run(folder)
-    is_routed = bool(state.get('output_batch')) or out_dir.name == 'delivery'
-    if not is_routed and core.ROOT != Path(__file__).resolve().parent and not Path(folder).resolve().is_relative_to((Path(__file__).resolve().parent / 'tests' / 'artifacts').resolve()):
-        out_dir = core.ROOT / 'outputs' / out_dir.name
-    out_dir = out_dir / 'Imaris结果文件'
+
+    target = output_dir_for_run(folder)
+    is_routed = bool(state.get('output_batch')) or target.name == 'delivery'
+    if (not is_routed and core.ROOT != Path(__file__).resolve().parent
+            and not Path(folder).is_relative_to((Path(__file__).resolve().parent / 'tests' / 'artifacts').resolve())):
+        target = core.ROOT / 'outputs' / target.name
+    return target / 'Imaris结果文件'
+
+
+def _copy_verified_ims(source, destination, expected_hash, replace=False):
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix='.ims-', suffix='.tmp',
+                                     delete=False) as staging:
+        temp = Path(staging.name)
+    try:
+        shutil.copy2(source, temp)
+        if core.sha256(temp) != expected_hash:
+            raise ValueError('IMS 副本核验失败：%s' % destination)
+        if replace:
+            os.replace(temp, destination)
+        else:
+            temp.rename(destination)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _finish_ims_publication(folder, job, field_index, out_dir, references):
+    journal_path = resources.safe_child(job / IMS_PUBLICATION, folder / 'field_jobs')
+    if journal_path is None:
+        raise ValueError('[E_IMS_PUBLISH_PATH] IMS 交付记录不在本批次视野目录内')
+    journal = json.loads(journal_path.read_text(encoding='utf-8'))
+    source = Path(journal['source'])
+    destination = Path(journal['destination'])
+    expected_hash = journal['sha256']
+    record_path = resources.safe_child(job / journal['record'], job)
+    if (destination.parent != out_dir or resources.safe_child(destination, out_dir) is None
+            or not source.is_absolute() or record_path is None
+            or record_path.parent.parent != job or record_path.name != 'field_verified.json'):
+        raise ValueError('[E_IMS_PUBLISH_PATH] IMS 交付记录包含无效路径')
+
+    if not destination.is_file() and not destination.exists() and source.is_file():
+        if core.sha256(source) == expected_hash:
+            _copy_verified_ims(source, destination, expected_hash)
+    if not destination.is_file() or core.sha256(destination) != expected_hash:
+        if journal.get('committed'):
+            return
+        raise ValueError('[E_IMS_PUBLISH_CHANGED] IMS 交付尚未提交，交付文件缺失或已变化：%s' % destination)
+
+    def update_path(entry, key, required=True):
+        current = Path(entry[key]).resolve() if entry.get(key) else None
+        if current == destination:
+            return False
+        if current != source:
+            if required:
+                raise ValueError('[E_IMS_PUBLISH_REFERENCE] IMS 交付记录与核验路径不一致')
+            return False
+        entry[key] = str(destination)
+        return True
+
+    if not journal.get('committed'):
+        record = json.loads(record_path.read_text(encoding='utf-8'))
+        if (record.get('final_sha256') != expected_hash or record.get('saved_parameters_verified') is not True
+                or record.get('raw_channels_unchanged') is not True):
+            raise ValueError('[E_IMS_PUBLISH_REFERENCE] IMS 交付记录与核验指纹不一致')
+        if update_path(record, 'final_ims'):
+            core.atomic_json(record_path, record)
+        for name, key in (('field_pending_verification.json', 'final_ims'), ('saved_metadata.json', 'image')):
+            path = resources.safe_child(record_path.parent / name, job)
+            if path is not None and path.is_file():
+                obj = json.loads(path.read_text(encoding='utf-8'))
+                if update_path(obj, key, required=False):
+                    core.atomic_json(path, obj)
+        summary_path = job / 'final_verified.json'
+        summary = json.loads(summary_path.read_text(encoding='utf-8'))
+        if update_path(summary['fields'][0], 'final_ims'):
+            core.atomic_json(summary_path, summary)
+        batch_summary = folder / 'final_verified.json'
+        if batch_summary.is_file():
+            verification = json.loads(batch_summary.read_text(encoding='utf-8'))
+            if update_path(verification['fields'][field_index], 'final_ims'):
+                core.atomic_json(batch_summary, verification)
+        journal['committed'] = True
+        core.atomic_json(journal_path, journal)
+
+    if journal.get('retire'):
+        if (Path(journal['retire']) != source or source.parent != record_path.parent
+                or not source.match('*_result_*.ims') or resources.safe_child(source, job) is None):
+            raise ValueError('[E_IMS_PUBLISH_PATH] 待清理的 IMS 路径无效')
+        if source.exists():
+            external = references()
+            if (external is None or source in external or core.sha256(source) != expected_hash
+                    or resources.remove_scratch(source, job) is None):
+                return
+    journal_path.unlink(missing_ok=True)
+
+
+def _publication_references(folder):
+    # Load legacy cross-batch references only if a source will actually be retired.
+    loaded = False
+    paths = None
+
+    def references():
+        nonlocal loaded, paths
+        if not loaded:
+            paths = resources.other_batch_result_references(folder)
+            loaded = True
+        return paths
+
+    return references
+
+
+def recover_ims_publications(folder, state):
+    folder = Path(folder).resolve()
+    if not any(folder.glob('field_jobs/*/' + IMS_PUBLICATION)):
+        return
+    target = _ims_delivery_dir(folder, state)
+    references = _publication_references(folder)
+    for index, item in enumerate(state['fields']):
+        job = folder / 'field_jobs' / item['id']
+        if (job / IMS_PUBLICATION).is_file():
+            _finish_ims_publication(folder, job, index, target, references)
+
+
+def export_readable_ims(folder, state, expected_files=None, replace_field_ids=None, quarantine_conflicts=False, move_master=False, moved_out=None):
+    """Publish an SHA-verified IMS per field and, if requested, retire the internal master."""
+    folder = Path(folder).resolve()
+    out_dir = _ims_delivery_dir(folder, state)
     out_dir.mkdir(parents=True, exist_ok=True)
-    batch_field_jobs = (Path(folder).resolve() / 'field_jobs').resolve()
+    recover_ims_publications(folder, state)
+    references = _publication_references(folder)
     used = set()
     exported = []
     existing_links = []
     quarantined = []
     replace_set = set(replace_field_ids or ())
-    for item in state.get('fields', []):
-        job = Path(folder) / 'field_jobs' / item['id']
+    for index, item in enumerate(state['fields']):
+        job = folder / 'field_jobs' / item['id']
         vfile = job / 'final_verified.json'
         if not vfile.is_file():
             raise ValueError('缺少视野 %s 的 IMS 核验摘要' % item['id'])
@@ -771,6 +899,9 @@ def export_readable_ims(folder, state, expected_files=None, replace_field_ids=No
             idx += 1
         used.add(cand_name.casefold())
         dst = out_dir / cand_name
+        if move_master and (resources.safe_child(dst, out_dir) is None
+                            or resources.safe_child(job / IMS_PUBLICATION, folder / 'field_jobs') is None):
+            raise ValueError('[E_IMS_PUBLISH_PATH] IMS 交付路径包含无效目录或联接')
         if expected_files is not None and dst.absolute() not in expected_files:
             raise ValueError('IMS 交付位置与已核验的交付记录不一致')
         need_write = False
@@ -790,63 +921,22 @@ def export_readable_ims(folder, state, expected_files=None, replace_field_ids=No
         else:
             need_write = True
         if need_write:
-            with tempfile.NamedTemporaryFile(dir=out_dir, prefix='.ims-', suffix='.tmp',
-                                             delete=False) as staging:
-                temp = Path(staging.name)
-            try:
-                shutil.copy2(final_src, temp)
-                if core.sha256(temp) != expected_hash:
-                    raise ValueError('IMS 副本核验失败：%s' % dst)
-                if item['id'] in replace_set and dst.exists():
-                    os.replace(temp, dst)
-                else:
-                    # On Windows rename fails if another writer already published this name.
-                    temp.rename(dst)
-            finally:
-                temp.unlink(missing_ok=True)
-        if move_master:
-            try:
-                final_resolved = final_src.resolve()
-                dst_resolved = dst.resolve()
-                can_move = (
-                    final_resolved.is_relative_to(batch_field_jobs)
-                    and not final_src.is_symlink()
-                    and dst_resolved != final_resolved
-                    and dst.is_file()
-                    and core.sha256(dst) == expected_hash
-                )
-            except OSError:
-                can_move = False
-            if can_move:
-                match_rec['final_ims'] = str(dst)
-                core.atomic_json(match_rec_path, match_rec)
-                pend_path = match_rec_path.parent / 'field_pending_verification.json'
-                if pend_path.is_file():
-                    try:
-                        pend_obj = json.loads(pend_path.read_text(encoding='utf-8'))
-                        if isinstance(pend_obj, dict):
-                            pend_obj['final_ims'] = str(dst)
-                            core.atomic_json(pend_path, pend_obj)
-                    except (OSError, ValueError, TypeError):
-                        pass
-                sm_path = match_rec_path.parent / 'saved_metadata.json'
-                if sm_path.is_file():
-                    try:
-                        sm_obj = json.loads(sm_path.read_text(encoding='utf-8'))
-                        if isinstance(sm_obj, dict):
-                            sm_obj['image'] = str(dst)
-                            core.atomic_json(sm_path, sm_obj)
-                    except (OSError, ValueError, TypeError):
-                        pass
-                vf_data['fields'][0]['final_ims'] = str(dst)
-                core.atomic_json(vfile, vf_data)
-                if moved_out is not None:
-                    moved_out[str(final_resolved)] = str(dst)
-                try:
-                    if final_src.is_file() and resources.exclusive_available(final_src):
-                        final_src.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            _copy_verified_ims(final_src, dst, expected_hash, replace=item['id'] in replace_set and dst.exists())
+        if move_master and dst.resolve() != final_src.resolve():
+            final_resolved = final_src.resolve()
+            retire = (final_resolved.parent == match_rec_path.parent
+                      and resources.safe_child(final_src, job) is not None
+                      and final_src.match('*_result_*.ims'))
+            core.atomic_json(job / IMS_PUBLICATION, {
+                'source': str(final_resolved),
+                'destination': str(dst),
+                'record': str(match_rec_path.relative_to(job)),
+                'sha256': expected_hash,
+                'retire': str(final_resolved) if retire else None,
+            })
+            _finish_ims_publication(folder, job, index, out_dir, references)
+            if moved_out is not None and retire:
+                moved_out[str(final_resolved)] = str(dst)
         exported.append(str(dst))
     if expected_files is not None and {Path(p).absolute() for p in exported} != expected_files:
         raise ValueError('IMS 交付清单未覆盖全部已记录的文件')
@@ -904,6 +994,7 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
     replace_deliveries = set(state.get('replace_delivery_fields') or state.get('repaired_fields') or ())
     fields_since_recycle = 0
     try:
+        recover_ims_publications(folder, state)
         for item in state['fields']:
             if _is_stop_requested(folder, stop_event):
                 raise InterruptedError('已请求安全停止')
@@ -938,15 +1029,29 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
                 src_path = Path(item['source'])
                 if not src_path.is_file() or core.sha256(src_path) != expected_src_sha:
                     raise ValueError('[E_SOURCE_CHANGED] 源文件内容与冻结指纹不一致，已阻止继续执行：%s' % item['image'])
+            verified_checkpoint = False
+            if (item['status'] in ('verifying', 'failed', 'stopped') and item['id'] not in pending_repairs
+                    and child.is_file() and (job / 'released.json').is_file()
+                    and (job / 'final_verified.json').is_file()):
+                # Older versions could clean an already verified field before marking it complete.
+                import completion_recovery
+                try:
+                    completion_recovery.verify_single_field_job(job, child)
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+                else:
+                    verified_checkpoint = True
+                    update(folder, state, item, 'complete', manifest=str(child), verified_at=core.now(), error=None)
             if item['status'] == 'complete' and child.exists() and item['id'] not in pending_repairs:
                 try:
                     child_obj = json.loads(child.read_text(encoding='utf-8'))
                     has_conv = all(r.get('converted_source') and Path(r['converted_source']).is_file() for r in child_obj.get('approved', []))
-                    if has_conv:
-                        verify(child, update_latest=False)
-                    else:
-                        import completion_recovery
-                        completion_recovery.verify_single_field_job(job, child)
+                    if not verified_checkpoint:
+                        if has_conv:
+                            verify(child, update_latest=False)
+                        else:
+                            import completion_recovery
+                            completion_recovery.verify_single_field_job(job, child)
                 except (OSError, ValueError, KeyError, TypeError) as verify_exc:
                     update(folder, state, item, 'needs_repair', error=str(verify_exc))
                     core.atomic_json(
@@ -1061,9 +1166,7 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
                 core.atomic_json(dest / 'field_pending_verification.json', record)
                 update(folder, state, item, 'verifying', reused=True)
                 verify(child, update_latest=False)
-                released = False
             else:
-                released = False
                 total_attempts = max(1, int(max_field_retries) + 1)
                 field_succeeded = False
                 for attempt in range(1, total_attempts + 1):
@@ -1079,7 +1182,6 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
                         worker('run', child, folder, state, live, **w_kw)
                         update(folder, state, item, 'releasing')
                         worker('release', child, folder, state, live, **w_kw)
-                        released = True
                         update(folder, state, item, 'verifying')
                         verify(child, update_latest=False)
                         field_succeeded = True
@@ -1087,7 +1189,7 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
                     except Exception as field_exc:
                         if isinstance(field_exc, InterruptedError) or _is_stop_requested(folder, stop_event) or state.get('resource_stop_reason'):
                             raise
-                        if attempt < total_attempts:
+                        if attempt < total_attempts and item.get('status') != 'verifying':
                             item['retry_count'] = attempt
                             item['last_retry_error'] = str(field_exc)
                             _live_update(
@@ -1106,7 +1208,7 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
                                 except Exception:
                                     pass
                                 fields_since_recycle = 0
-                            _cleanup_retry_scratch(job)
+                            _cleanup_retry_scratch(job, state['policy']['cleanup_intermediates'])
                             wait_end = time.monotonic() + max(0.0, float(retry_delay_sec))
                             while time.monotonic() < wait_end:
                                 if _is_stop_requested(folder, stop_event):
@@ -1120,18 +1222,11 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
                         raise
                 if not field_succeeded:
                     continue
-            cleanup = resources.cleanup(
-                job,
-                rows[0]['source_sha256'],
-                released,
-                state['policy']['cleanup_intermediates'],
-                batch_folder=state.get('output_batch'),
-            )
             pending_repairs.discard(item['id'])
             if 'pending_repair_fields' in state or 'repaired_fields' in state:
                 state['pending_repair_fields'] = sorted(pending_repairs)
                 state['repaired_fields'] = sorted(pending_repairs)
-            update(folder, state, item, 'complete', cleanup=cleanup, verified_at=core.now(), manifest=str(child), error=None)
+            update(folder, state, item, 'complete', verified_at=core.now(), manifest=str(child), error=None)
             deferred_cleanup(folder, state)
             if not item.get('reused'):
                 fields_since_recycle += 1
@@ -1173,21 +1268,14 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
         if export_excel:
             from excel_delivery import export_workbook
             workbook = export_workbook(folder)
-            verification['workbook'] = str(workbook)
-            moved_finals = {}
-            verification['readable_ims'] = export_readable_ims(
+            readable = export_readable_ims(
                 folder,
                 state,
                 replace_field_ids=replace_deliveries or None,
                 move_master=bool(state['policy'].get('cleanup_intermediates', True)),
-                moved_out=moved_finals,
             )
-            if moved_finals:
-                for f_meta in verification.get('fields', []):
-                    if isinstance(f_meta, dict) and f_meta.get('final_ims'):
-                        old_key = str(Path(f_meta['final_ims']).resolve())
-                        if old_key in moved_finals:
-                            f_meta['final_ims'] = moved_finals[old_key]
+            verification = json.loads((folder / 'final_verified.json').read_text(encoding='utf-8'))
+            verification.update(workbook=str(workbook), readable_ims=readable)
             core.atomic_json(folder / 'final_verified.json', verification)
         state['status'] = 'complete'
         state['keep_awake_active'] = False

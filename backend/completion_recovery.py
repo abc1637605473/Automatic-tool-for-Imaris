@@ -1143,6 +1143,11 @@ def ensure_complete(latest, repair_delivery=False, delivery_meta=None):
     manifest = _object(manifest_path)
     _validate_run_folder(folder, manifest_path, manifest)
     expected = _rows(manifest)
+    state_path = folder / 'batch_state.json'
+    state = _object(state_path) if state_path.is_file() or manifest.get('batch_format') == 'field_queue_v1' else None
+    if state is not None:
+        from batch_runner import recover_ims_publications
+        recover_ims_publications(folder, state)
     verification = _object(folder / 'final_verified.json')
     if (verification['complete'] is not True
             or verification['manifest_sha256'] != core.sha256(manifest_path)
@@ -1153,10 +1158,7 @@ def ensure_complete(latest, repair_delivery=False, delivery_meta=None):
     if len(final_paths) != len(fields) or len(fields) != verification['field_count']:
         raise ValueError('[E_RECOVERY_IMS_MISMATCH] 批次核验摘要中的 IMS 列表不一致')
 
-    state = None
-    state_path = folder / 'batch_state.json'
-    if state_path.is_file() or manifest.get('batch_format') == 'field_queue_v1':
-        state = _object(state_path)
+    if state is not None:
         if state['status'] != 'complete':
             raise ValueError('[E_RECOVERY_BATCH_INCOMPLETE] 批次检查点未完成')
         results = {}

@@ -360,6 +360,7 @@ def verify_batch(run_id=None):
         else:
             raise ValueError('[E_RECOVERY_BAD_MANIFEST] 该批次缺少执行清单，无法核验')
     rid = _custom_run_id(target_dir) if target_dir.name == 'batch' else target_dir.name
+    from batch_runner import recover_ims_publications
     from completion_recovery import RecoveryError, ensure_complete, verify_single_field_job
     bs_path = target_dir / 'batch_state.json'
     fv_path = target_dir / 'final_verified.json'
@@ -368,6 +369,7 @@ def verify_batch(run_id=None):
         if bs_err:
             raise ValueError('[E_CORRUPT_BATCH_STATE] 批次检查点损坏：%s' % bs_err)
         if bs_obj.get('status') != 'complete':
+            recover_ims_publications(target_dir, bs_obj)
             from engine import verify_run
             damaged = []
             for item in (bs_obj.get('fields') or []):
@@ -922,6 +924,8 @@ def recycle_native_session(reason='', force_kill=False):
 
 def prepare_field_repair(folder, damaged_fields):
     """Reset ONLY damaged fields in an interrupted/damaged complete batch while preserving intact fields."""
+    from batch_runner import IMS_PUBLICATION
+
     folder = Path(folder).resolve()
     damaged_ids = {d.get('id') for d in damaged_fields if isinstance(d, dict) and d.get('id')}
     damaged_sources = {d.get('source') for d in damaged_fields if isinstance(d, dict) and d.get('source')}
@@ -940,7 +944,8 @@ def prepare_field_repair(folder, damaged_fields):
             reset_ids.append(item['id'])
             job = folder / 'field_jobs' / item['id']
             if job.is_dir():
-                for fname in ('execution_manifest.json', 'results.json', 'final_verified.json', 'preflight.json', 'worker_completed.json', 'released.json'):
+                for fname in ('execution_manifest.json', 'results.json', 'final_verified.json', 'preflight.json',
+                              'worker_completed.json', 'released.json', IMS_PUBLICATION):
                     (job / fname).unlink(missing_ok=True)
                 for p in (
                     list(job.glob('*/field_verified.json'))

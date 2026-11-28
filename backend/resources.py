@@ -294,12 +294,107 @@ def exclusive_available(path):
     return True
 
 
+def safe_child(path, root):
+    """Return a lexical child only when no part of its path redirects elsewhere."""
+    path = Path(os.path.abspath(path))
+    root = Path(os.path.abspath(root))
+    if root not in path.parents:
+        return None
+    try:
+        if path.resolve() != path:
+            return None
+        cursor = path
+        while cursor != root.parent:
+            try:
+                info = cursor.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if getattr(info, 'st_file_attributes', 0) & 0x400:
+                    return None
+            cursor = cursor.parent
+    except (OSError, RuntimeError):
+        return None
+    return path
+
+
+def field_result_references(job):
+    """Read the result paths retained by the current field's checkpoints."""
+    files = [job / 'final_verified.json', job / 'ims_publish_pending.json']
+    files += list(job.glob('*/field_verified.json')) + list(job.glob('*/field_pending_verification.json'))
+    return _recorded_final_paths(files)
+
+
+def _recorded_final_paths(files):
+    paths = set()
+    for file in files:
+        try:
+            data = json.loads(file.read_text(encoding='utf-8'))
+            entries = [data, *data.get('fields', ())]
+            for entry in entries:
+                for key in ('final_ims', 'retire'):
+                    if entry.get(key):
+                        paths.add(Path(entry[key]).resolve())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, AttributeError, TypeError, RuntimeError):
+            return None
+    return paths
+
+
+def other_batch_result_references(folder):
+    """Preserve legacy results that an earlier implementation let batches share."""
+    runs = core.DATA / 'runs'
+    patterns = (
+        '*/final_verified.json', '*/*/field_verified.json', '*/*/field_pending_verification.json',
+        '*/field_jobs/*/final_verified.json', '*/field_jobs/*/*/field_verified.json',
+        '*/field_jobs/*/*/field_pending_verification.json',
+    )
+    files = (p for pattern in patterns for p in runs.glob(pattern) if not p.is_relative_to(folder))
+    return _recorded_final_paths(files)
+
+
+def remove_scratch(path, root):
+    path = safe_child(path, root)
+    if path is None:
+        return None
+    try:
+        if path.is_file() and exclusive_available(path):
+            size = path.stat().st_size
+            path.unlink()
+            return size
+    except OSError:
+        pass
+    return None
+
+
+def _converted_in_use(job, base, path):
+    if base != core.DATA.resolve():
+        return False
+    for manifest in (base / 'runs').glob('*/field_jobs/*/execution_manifest.json'):
+        if manifest.parent == job:
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding='utf-8'))
+            for row in data['approved']:
+                if row.get('converted_source') and Path(row['converted_source']).resolve() == path:
+                    verified = manifest.parent / row['native_metadata']['id'] / 'field_verified.json'
+                    if not verified.is_file():
+                        return True
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            return True
+    return False
+
+
 def cleanup(job_dir, source_hash, released, enabled=None, batch_folder=None):
     if enabled is None:
         enabled = policy()['cleanup_intermediates']
+    result = {'removed': [], 'bytes': 0}
     if not released or not enabled:
-        return {'removed': [], 'bytes': 0}
-    root = Path(job_dir).resolve()
+        return result
+    root = Path(os.path.abspath(job_dir))
     if batch_folder:
         from engine.output_route import checked
         allowed_roots = (checked(batch_folder),)
@@ -307,88 +402,63 @@ def cleanup(job_dir, source_hash, released, enabled=None, batch_folder=None):
             raise ValueError('[E_CLEANUP_PATH] 清理路径与指定批次不符')
     else:
         allowed_roots = (core.ROOT.resolve(), core.DATA.resolve())
-    verified_files = list(root.glob('*/field_verified.json'))
-    if not any(a in root.parents for a in allowed_roots) or not verified_files:
+    if (not any(safe_child(root, base) for base in allowed_roots)
+            or not list(root.glob('*/field_verified.json'))):
         raise ValueError('[E_CLEANUP_UNVERIFIED] 仅允许清理工具目录内已通过核验的任务中间文件')
-    keep_finals = set()
-    for vf in verified_files:
-        try:
-            rec = json.loads(vf.read_text(encoding='utf-8'))
-            if isinstance(rec, dict) and isinstance(rec.get('final_ims'), str) and rec['final_ims']:
-                keep_finals.add(Path(rec['final_ims']).resolve())
-        except (OSError, ValueError, TypeError):
-            pass
-    candidates = (
-        list(root.glob('*/imported_*.ims'))
-        + list(root.glob('*/native_preflight_*.ims'))
-        + list(root.glob('*/failure_checkpoint_*.ims'))
-        + list(root.glob('failure_checkpoint_*.ims'))
-        + list(root.glob('pf_*.ims'))
-    )
+
+    candidates = {}
+    for pattern in ('*/imported_*.ims', '*/native_preflight_*.ims', 'pf_*.ims'):
+        candidates.update((p, root) for p in root.glob(pattern))
+    keep_finals = field_result_references(root)
     if keep_finals:
-        for res_ims in root.glob('*/*_result_*.ims'):
-            try:
-                if res_ims.resolve() not in keep_finals:
-                    candidates.append(res_ims)
-            except OSError:
-                pass
+        ims = {p for pattern in ('*/*_result_*.ims', '*/failure_checkpoint_*.ims', 'failure_checkpoint_*.ims')
+               for p in root.glob(pattern) if p not in keep_finals}
+        external = other_batch_result_references(root.parent.parent) if ims else set()
+        if external is not None:
+            candidates.update((p, root) for p in ims - external)
     for base in allowed_roots:
         for ext in ('.oib', '.nd2'):
-            staged = base / 'inputs' / (source_hash[:20] + ext)
-            if staged.exists():
-                candidates.append(staged)
-    conv_roots = [(base / 'converted_sources').resolve() for base in allowed_roots]
-    converted_candidates = set()
-    job_man = root / 'execution_manifest.json'
-    if job_man.is_file():
+            candidates[base / 'inputs' / (source_hash[:20] + ext)] = base / 'inputs'
+
+    converted = set()
+    originals = set()
+    try:
+        manifest = json.loads((root / 'execution_manifest.json').read_text(encoding='utf-8'))
+        rows = manifest.get('approved', ())
+        originals = {Path(row['path']).resolve() for row in rows if row.get('path')}
+        for row in rows:
+            path_value = row.get('converted_source')
+            if not path_value or row.get('source_sha256', source_hash) != source_hash:
+                continue
+            for base in allowed_roots:
+                conv_dir = base / 'converted_sources' / root.name
+                path = safe_child(path_value, conv_dir)
+                if (path is not None and path.parent == conv_dir and path.match('*_src_*.ims')
+                        and path not in originals and not _converted_in_use(root, base, path)):
+                    candidates[path] = conv_dir
+                    converted.add(path)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        pass
+
+    emptied = set()
+    for path, boundary in candidates.items():
+        if path in originals:
+            continue
+        size = remove_scratch(path, boundary)
+        if size is None:
+            continue
+        result['bytes'] += size
+        result['removed'].append(str(path))
+        if path in converted:
+            emptied.add(path.parent)
+
+    for folder in emptied:
         try:
-            jm = json.loads(job_man.read_text(encoding='utf-8'))
-            for row in (jm.get('approved') or ()):
-                if not isinstance(row, dict):
-                    continue
-                cs = row.get('converted_source')
-                if not cs or not isinstance(cs, str):
-                    continue
-                try:
-                    cp = Path(cs).resolve()
-                except OSError:
-                    continue
-                if any(cr in cp.parents for cr in conv_roots):
-                    candidates.append(cp)
-                    converted_candidates.add(cp)
-        except (OSError, ValueError, TypeError):
-            pass
-    removed = []
-    count = 0
-    seen = set()
-    unlinked_conv_dirs = set()
-    for p in candidates:
-        p = p.resolve()
-        key = str(p)
-        if key in seen:
-            continue
-        seen.add(key)
-        if not any(a in p.parents for a in allowed_roots) or not p.is_file() or not exclusive_available(p):
-            continue
-        size = p.stat().st_size
-        p.unlink()
-        count += size
-        removed.append(str(p))
-        if p in converted_candidates and any(cr == p.parent.parent for cr in conv_roots):
-            unlinked_conv_dirs.add(p.parent)
-    for conv_sub in unlinked_conv_dirs:
-        if not conv_sub.is_dir():
-            continue
-        for meta_name in ('verified.json', 'converter_arguments.json', 'wrapper_arguments.json', 'converter.log'):
-            mp = conv_sub / meta_name
-            try:
-                if mp.is_file() and not mp.is_symlink() and exclusive_available(mp):
-                    mp.unlink()
-            except OSError:
-                pass
-        try:
-            if not any(conv_sub.iterdir()):
-                conv_sub.rmdir()
+            if any(folder.glob('*.ims')):
+                continue
+            for name in ('verified.json', 'converter_arguments.json', 'wrapper_arguments.json', 'converter.log'):
+                remove_scratch(folder / name, folder)
+            folder.rmdir()
         except OSError:
             pass
-    return {'removed': removed, 'bytes': count}
+    return result

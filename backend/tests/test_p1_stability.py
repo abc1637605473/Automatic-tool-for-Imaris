@@ -134,6 +134,78 @@ class P1StabilityTests(unittest.TestCase):
         self.assertEqual(st['status'], 'complete')
         self.assertEqual(st['fields'][0]['retry_count'], 1)
 
+    def test_batch_persists_complete_before_deleting_conversion(self):
+        import completion_recovery
+
+        run_dir, manifest = self._setup_two_field_batch()
+        field_job = run_dir / 'field_jobs' / 'id1'
+        converted = self.data / 'converted_sources' / 'id1' / 'f1_src_1234.ims'
+        converted.parent.mkdir(parents=True)
+        converted.write_bytes(b'converted source')
+        saw_verified_cleanup = False
+
+        class PowerLoss(BaseException):
+            pass
+
+        def worker(mode, child, *_args, **_kwargs):
+            if mode == 'release':
+                core.atomic_json(Path(child).parent / 'released.json', {'dataset_released': True})
+
+        def verify(child, **_kwargs):
+            job = Path(child).parent
+            field = job / 'field'
+            field.mkdir()
+            final = field / 'f1_result_1234.ims'
+            final.write_bytes(b'final IMS')
+            core.atomic_json(field / 'field_verified.json', {'final_ims': str(final)})
+            core.atomic_json(job / 'final_verified.json', {'complete': True, 'fields': [{'final_ims': str(final)}]})
+
+        real_cleanup = resources.cleanup
+
+        def cleanup(job, *args, **kwargs):
+            nonlocal saw_verified_cleanup
+            if job == field_job:
+                state = json.loads((run_dir / 'batch_state.json').read_text(encoding='utf-8'))
+                self.assertEqual(state['fields'][0]['status'], 'complete')
+                real_cleanup(job, *args, **kwargs)
+                self.assertFalse(converted.exists())
+                saw_verified_cleanup = True
+                raise PowerLoss
+            return real_cleanup(job, *args, **kwargs)
+
+        with patch.object(batch_runner, 'convert', return_value={
+            'converted': str(converted), 'converted_sha256': core.sha256(converted),
+            'native_metadata': {'id': 'id1'}, 'z_order': 'same_verified',
+        }), patch.object(batch_runner, 'worker', side_effect=worker), \
+             patch.object(batch_runner, 'verify', side_effect=verify), \
+             patch.object(batch_runner, 'set_keep_awake', return_value=True), \
+             patch.object(batch_runner, '_set_keep_awake', return_value=True), \
+             patch.object(resources, 'sample', return_value={}), \
+             patch.object(resources, 'violations', return_value=[]), \
+             patch.object(resources, 'cleanup', side_effect=cleanup):
+            with self.assertRaises(PowerLoss):
+                batch_runner.run(manifest, lambda _child: None, {}, export_excel=False)
+        self.assertTrue(saw_verified_cleanup)
+
+        # An older interrupted version can have the same evidence but a stale status.
+        checkpoint = run_dir / 'batch_state.json'
+        state = json.loads(checkpoint.read_text(encoding='utf-8'))
+        state['fields'][0]['status'] = 'verifying'
+        core.atomic_json(checkpoint, state)
+        with patch.object(batch_runner, 'set_keep_awake', return_value=True), \
+             patch.object(batch_runner, '_set_keep_awake', return_value=True), \
+             patch.object(resources, 'sample', return_value={}), \
+             patch.object(resources, 'violations', return_value=[]), \
+             patch.object(resources, 'cleanup', side_effect=PowerLoss), \
+             patch.object(batch_runner, 'convert') as convert, \
+             patch.object(completion_recovery, 'verify_single_field_job') as verify_existing:
+            with self.assertRaises(PowerLoss):
+                batch_runner.run(manifest, lambda _child: None, {}, export_excel=False)
+        verify_existing.assert_called_once_with(field_job, field_job / 'execution_manifest.json')
+        convert.assert_not_called()
+        state = json.loads(checkpoint.read_text(encoding='utf-8'))
+        self.assertEqual(state['fields'][0]['status'], 'complete')
+
     def test_p1_8_continue_on_error_produces_partial_failed_with_checkpoints(self):
         run_dir, m_path = self._setup_two_field_batch()
         calls = {'id1': 0, 'id2': 0}
