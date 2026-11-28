@@ -17,7 +17,7 @@ import core
 import directories
 import resources
 import sample_registry
-from engine import local_env, prepare_run, session_profile
+from engine import local_env, prepare_run
 
 
 class FakeND2File:
@@ -227,96 +227,84 @@ class PortableAndND2Tests(unittest.TestCase):
         finally:
             core.ROOT = orig_root
 
-    def test_2k_high_dpi_calibration_profile(self):
-        s = {'pid': 99999, 'hwnd': 1, 'client_size': [2560, 1360], 'dpi': 144}
-        before = core.DATA / 'step1.png'
-        after = core.DATA / 'step2.png'
-        im_b = Image.new('RGB', (2560, 1360), (30, 30, 30))
-        im_a = Image.new('RGB', (2560, 1360), (30, 30, 30))
-        # Draw high-contrast mock Edit / Unify buttons so contrast check passes
-        for px in range(140, 160):
-            for py in range(810, 830):
-                im_b.putpixel((px, py), (180, 180, 180))
-                im_a.putpixel((px, py), (80, 220, 140))
-        for px in range(170, 215):
-            for py in range(1042, 1058):
-                im_a.putpixel((px, py), (220, 220, 220) if (px + py) % 2 else (60, 60, 60))
-        im_b.save(before)
-        im_a.save(after)
-        orig_root = session_profile.ROOT
-        session_profile.ROOT = core.DATA
-        try:
-            with self.assertRaisesRegex(ValueError, '纯色'):
-                session_profile.save_calibrated_profile(s, before, before, [150, 820], [190, 1050])
-            prof = session_profile.save_calibrated_profile(
-                s, before, after, [150, 820], [190, 1050],
-                imaris_version='Imaris 10.1.0', imaris_install=r'C:\Program Files\Bitplane\Imaris 10.1.0',
-            )
-            self.assertEqual(prof['client_size'], [2560, 1360])
-            self.assertEqual(prof['dpi'], 144)
-            self.assertEqual(prof['edit'], [150, 820])
-            self.assertEqual(prof['unify'], [190, 1050])
-            self.assertEqual(prof['imaris_version'], 'Imaris 10.1.0')
-            st = session_profile.profile_status()
-            self.assertTrue(st['calibrated'])
+    def test_fragment_sum_and_roi_mask_v05(self):
+        import importlib
+        import types
 
-            # Verify verify_current skips re-toggling if Unify is already visible and handles slight shift
-            with patch.object(session_profile, 'binding', return_value=dict(s)), \
-                 patch.object(session_profile, 'capture', side_effect=lambda _s, p: im_a.save(p)), \
-                 patch.object(session_profile.u, 'PostMessageW') as post_mock:
-                res = session_profile.verify_current(s['pid'], persist=False)
-                self.assertTrue(res['buttons_verified'])
-                self.assertGreaterEqual(res['unify_anchor_similarity'], 0.84)
-                post_mock.assert_not_called()
-        finally:
-            session_profile.ROOT = orig_root
+        fake_imaris_lib = types.SimpleNamespace()
+        fake_imaris = types.SimpleNamespace()
+        sys.modules.pop('engine.xt_worker', None)
+        with patch.dict(sys.modules, {'ImarisLib': fake_imaris_lib, 'Imaris': fake_imaris}), \
+             patch('engine.native_paths.native', side_effect=str), \
+             patch('engine.local_env.load_config', return_value={'temp': str(core.DATA / 'temp'), 'imaris_install': str(self.tmp_root), 'python_modern': sys.executable}), \
+             patch('engine.local_env.is_valid_imaris_install', return_value=True):
+            xt_worker = importlib.import_module('engine.xt_worker')
 
-        # Test click_edit_step foreground activation fallback & unchanged panel detection
-        from engine import calibration
-        cal_dir = core.DATA / 'runtime' / 'native_captures'
-        cal_dir.mkdir(parents=True, exist_ok=True)
-        im_b.crop((0, 0, 400, 1200)).save(cal_dir / 'cal_step1.png')
-        im_b.crop((0, 0, 400, 1200)).save(cal_dir / 'cal_step1_panel.png')
-        (cal_dir / 'cal_state.json').write_text(json.dumps({
-            'pid': s['pid'], 'hwnd': 1, 'client_size': [2560, 1360], 'dpi': 144,
-            'step1_image': str(cal_dir / 'cal_step1.png'),
-        }), encoding='utf-8')
-        orig_cal_root = calibration.ROOT
-        calibration.ROOT = core.DATA
-        try:
-            # First capture unchanged -> activates foreground & retries; second capture shows panel switch
-            caps = [im_b.crop((0, 0, 400, 1200)), im_a.crop((0, 0, 400, 1200))]
-            idx = {'n': 0}
+        class _Surf:
+            def __init__(self, mask_vals):
+                self._mask_vals = mask_vals
+                self.mask_calls = []
 
-            def _cap_seq(_s, p):
-                img = caps[min(idx['n'], len(caps) - 1)]
-                idx['n'] += 1
-                img.save(p)
-                img.save(Path(p).with_name(Path(p).stem + '_panel.png'))
+            def GetNumberOfSurfaces(self):
+                return 3
 
-            with patch.object(calibration, 'binding', return_value=dict(s)), \
-                 patch.object(calibration, 'capture', side_effect=_cap_seq), \
-                 patch.object(calibration.u, 'GetForegroundWindow', return_value=999), \
-                 patch.object(calibration.u, 'ShowWindow'), \
-                 patch.object(calibration.u, 'SetForegroundWindow') as fg_mock, \
-                 patch.object(calibration.u, 'PostMessageW'), \
-                 patch.object(calibration.time, 'sleep'):
-                out = calibration.click_edit_step(150, 820)
-                self.assertIn('panel_url', out)
-                self.assertEqual(fg_mock.call_count, 2)  # Imaris foreground + restore browser
+            def GetStatisticsByName(self, _name):
+                return types.SimpleNamespace(mValues=[12.5, 7.25, 0.25])
 
-            # When both captures remain unchanged -> raises clear Chinese error
-            with patch.object(calibration, 'binding', return_value=dict(s)), \
-                 patch.object(calibration, 'capture', side_effect=lambda _s, p: (caps[0].save(p), caps[0].save(Path(p).with_name(Path(p).stem + '_panel.png')))), \
-                 patch.object(calibration.u, 'GetForegroundWindow', return_value=999), \
-                 patch.object(calibration.u, 'ShowWindow'), \
-                 patch.object(calibration.u, 'SetForegroundWindow'), \
-                 patch.object(calibration.u, 'PostMessageW'), \
-                 patch.object(calibration.time, 'sleep'):
-                with self.assertRaisesRegex(ValueError, '未检测到面板切换'):
-                    calibration.click_edit_step(150, 820)
-        finally:
-            calibration.ROOT = orig_cal_root
+            def GetMask(self, *args):
+                self.mask_calls.append(args)
+                vals = self._mask_vals
+                return types.SimpleNamespace(GetDataSubVolumeAs1DArrayBytes=lambda ox, oy, z, *_rest: vals[z])
+
+        measured = xt_worker.measure(_Surf([]))
+        self.assertEqual(measured['objects'], 3)
+        self.assertAlmostEqual(measured['volume_um3'], 20.0)
+
+        raw_z = bytes(bytearray([10, 20, 30, 40, 50, 60]))
+        mv_z = bytes(bytearray([1, 0, 1, 0, 1, 0]))
+        masked_u8 = xt_worker._apply_mask_slice(raw_z, mv_z, 'eTypeUInt8')
+        self.assertEqual(list(masked_u8), [10, 0, 30, 0, 50, 0])
+        masked_u16 = xt_worker._apply_mask_slice([100, 200, 300, 400, 500, 600], mv_z, 'eTypeUInt16')
+        self.assertEqual(list(masked_u16), [100, 0, 300, 0, 500, 0])
+
+        # Verify ROI-scoped GetMask box & sub-volume coordinates (ROI [2, 3, 2, 3, 1, 2] in 4x4x3 volume)
+        sub_calls = []
+
+        class _DS:
+            def GetType(self): return 'eTypeUInt8'
+            def GetSizeX(self): return 4
+            def GetSizeY(self): return 4
+            def GetSizeZ(self): return 3
+            def GetExtendMinX(self): return 0.0
+            def GetExtendMaxX(self): return 4.0
+            def GetExtendMinY(self): return 0.0
+            def GetExtendMaxY(self): return 4.0
+            def GetExtendMinZ(self): return 0.0
+            def GetExtendMaxZ(self): return 3.0
+            def GetDataSubVolumeAs1DArrayBytes(self, ox, oy, z, ch, t, nx, ny, nz):
+                sub_calls.append(('get', ox, oy, z, ch, nx, ny, nz))
+                return bytes(bytearray([11, 22, 33, 44]))
+            def SetDataSubVolumeAs1DArrayBytes(self, arr, ox, oy, z, ch, t, nx, ny, nz):
+                sub_calls.append(('set', list(arr), ox, oy, z, ch, nx, ny, nz))
+            def SetChannelName(self, ch, name):
+                sub_calls.append(('set_name', ch, name))
+
+        ds = _DS()
+        app = types.SimpleNamespace(
+            GetDataSet=lambda: ds,
+            SetChannelVisibility=lambda ch, vis: sub_calls.append(('set_vis', ch, vis)),
+        )
+        surf = _Surf([bytes(bytearray([1, 0, 0, 1])), bytes(bytearray([0, 1, 1, 0]))])
+        xt_worker.mask(app, surf, 2, 5, 'cell_mask', roi=[2, 3, 2, 3, 1, 2])
+        self.assertEqual(surf.mask_calls, [(1.0, 1.0, 0.0, 3.0, 3.0, 2.0, 2, 2, 2, 0)])
+        self.assertEqual(sub_calls, [
+            ('get', 1, 1, 0, 1, 2, 2, 1),
+            ('set', [11, 0, 0, 44], 1, 1, 0, 4, 2, 2, 1),
+            ('get', 1, 1, 1, 1, 2, 2, 1),
+            ('set', [0, 22, 33, 0], 1, 1, 1, 4, 2, 2, 1),
+            ('set_name', 4, 'cell_mask'),
+            ('set_vis', 4, False),
+        ])
 
     def test_filename_order_mode_freeze(self):
         # Unstructured filenames like img10.ims, img2.ims should pass and freeze in natural order.
@@ -503,35 +491,6 @@ class PortableAndND2Tests(unittest.TestCase):
             vol = core.read_channel_volume(fld, 1)
             self.assertEqual(vol.shape, (4, 8, 10))
             self.assertTrue(np.array_equal(vol, arr[:, 1]))
-
-    def test_capture_fallback_and_admin_error(self):
-        from engine import native_session
-
-        def _fake_rect(h, ref):
-            # Fill RECT (left, top, right, bottom)
-            obj = ref._obj
-            obj.left, obj.top, obj.right, obj.bottom = 0, 0, 1200, 800
-            return 1
-
-        out_path = core.DATA / 'cap_test.png'
-        fake_img = Image.new('RGB', (1200, 800), (40, 60, 80))
-        sess = {'hwnd': 12345, 'client_size': [1200, 800]}
-        with patch.object(native_session.u, 'IsIconic', return_value=0), \
-             patch.object(native_session.u, 'GetClientRect', side_effect=_fake_rect), \
-             patch.object(native_session.u, 'GetWindowRect', side_effect=_fake_rect), \
-             patch.object(native_session.u, 'ClientToScreen', return_value=1), \
-             patch.object(native_session.u, 'GetWindowDC', return_value=1), \
-             patch.object(native_session.u, 'ReleaseDC', return_value=1), \
-             patch.object(native_session.g, 'CreateCompatibleDC', return_value=2), \
-             patch.object(native_session.g, 'CreateCompatibleBitmap', return_value=3), \
-             patch.object(native_session.g, 'SelectObject', return_value=4), \
-             patch.object(native_session.g, 'DeleteObject', return_value=1), \
-             patch.object(native_session.g, 'DeleteDC', return_value=1), \
-             patch.object(native_session._u_err, 'PrintWindow', return_value=0), \
-             patch.object(native_session, '_grab_client_screen', return_value=fake_img):
-            native_session.capture(sess, out_path)
-            self.assertTrue(out_path.is_file())
-            self.assertTrue(out_path.with_name('cap_test_panel.png').is_file())
 
     def test_project_naming_skip_completed_and_cd68_iba1_ratio(self):
         import batch_runner

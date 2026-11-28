@@ -186,46 +186,16 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
         self.assertEqual(prog['event'], 'FIELD_INITIALIZED')
         self.assertEqual(prog['channels'], 6)
 
-    def test_xt_worker_unify_settles_before_clearing_selection(self):
+    def test_xt_worker_measure_fragment_sum(self):
         xt_worker, _lib, _fake_imaris = _load_fake_xt_worker(self.tmp)
-        out = self.tmp / 'job_unify'
-        out.mkdir(parents=True)
-        sleeps = []
-
         surf = types.SimpleNamespace(
             GetName=lambda: 'MR_ROI001_cell',
-            GetNumberOfSurfaces=lambda: 1 if len([s for s in sleeps if s == 0.25]) >= 1 else 3,
-            SetSelectedIndices=lambda idxs: None,
-            GetSelectedIndices=lambda: [0, 1],
+            GetNumberOfSurfaces=lambda: 3,
+            GetStatisticsByName=lambda _n: types.SimpleNamespace(mValues=[10.5, 4.25, 0.25]),
         )
-        # Keep pieces=2 during setup, then turn to 1 on first poll inside unify loop
-        poll = {'n': 0}
-        def num_surf():
-            poll['n'] += 1
-            return 2 if poll['n'] <= 2 else 1
-
-        events_seq = []
-        surf.GetNumberOfSurfaces = num_surf
-        surf.SetSelectedIndices = lambda idxs: events_seq.append(('SetSelectedIndices', list(idxs)))
-        app = types.SimpleNamespace(
-            SetSurpassSelection=lambda _s: None,
-            GetCurrentFileName=lambda: 'f.ims',
-        )
-        session = {'pid': 1, 'hwnd': 1, 'edit': [10, 10], 'unify': [20, 20], 'buttons_verified': True}
-
-        def fake_sleep(sec):
-            sleeps.append(sec)
-            events_seq.append(('sleep', sec))
-
-        with patch.object(xt_worker, 'ROOT', self.tmp), \
-             patch.object(xt_worker, 'worker_path', return_value=True), \
-             patch.object(xt_worker, 'click', return_value=None), \
-             patch.object(xt_worker.time, 'sleep', side_effect=fake_sleep):
-            pieces = xt_worker.unify(app, surf, out, session)
-
-        self.assertEqual(pieces, 2)
-        self.assertEqual(sleeps.count(0.25), 2)  # 0.25 between Edit & Unify, and 0.25 settle after merge
-        self.assertLess(events_seq.index(('sleep', 0.25), events_seq.index(('sleep', 0.25)) + 1), events_seq.index(('SetSelectedIndices', [])))
+        res = xt_worker.measure(surf)
+        self.assertEqual(res['objects'], 3)
+        self.assertAlmostEqual(res['volume_um3'], 15.0)
 
     def test_resources_should_recycle_and_violations_unchanged(self):
         import resources
@@ -375,34 +345,31 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
         self.assertEqual(worker_calls.count((f2_id, 'run')), 2)
         self.assertFalse((run_dir / 'field_jobs' / f2_id / 'preflight.json').exists())
 
-    def test_ensure_native_session_skips_preflight_when_already_verified(self):
+    def test_ensure_native_session_writes_fragment_sum_session(self):
         import analysis_manager
 
-        (self.tmp / 'runtime' / 'native_session.json').write_text(json.dumps({
-            'pid': 777, 'hwnd': 100, 'client_size': [1200, 800], 'dpi': 96,
-            'edit': [10, 20], 'unify': [30, 40], 'buttons_verified': True,
-        }), encoding='utf-8')
+        (self.tmp / 'runtime' / 'native_session.json').write_text(
+            json.dumps({'pid': 777, 'hwnd': 100}), encoding='utf-8'
+        )
         cfg = {'imaris_install': str(self.tmp), 'python37': sys.executable}
         cmds = []
 
         with patch.object(analysis_manager, 'ROOT', self.tmp), \
              patch.object(analysis_manager.ctypes.windll.user32, 'GetUserObjectInformationW', return_value=0), \
-             patch('engine.session_profile.profile_status', return_value={'calibrated': True}), \
-             patch('engine.session_profile.verify_current', side_effect=lambda pid: cmds.append(('verify_current', pid))), \
-             patch.object(analysis_manager, 'native_windows', return_value=[{'pid': 777, 'hwnd': 100, 'client_size': [1200, 800]}]), \
+             patch.object(analysis_manager, 'native_windows', return_value=[{'pid': 777, 'hwnd': 200, 'client_size': [1200, 800]}]), \
              patch.object(analysis_manager, 'ensure_alias', return_value={}), \
              patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
              patch.object(analysis_manager.local_env, 'check_xt_python', return_value=None), \
              patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
              patch.object(analysis_manager.subprocess, 'run', return_value=subprocess.CompletedProcess(['inspect'], 0, stdout=b'[{"app_id": 0}]')), \
-             patch('engine.native_session.binding', return_value={'pid': 777, 'hwnd': 200, 'client_size': [1200, 800], 'dpi': 96}), \
              patch.object(analysis_manager, 'command', side_effect=lambda mode, *_a: cmds.append(('command', mode))):
             analysis_manager.ensure_native_session(self.tmp / 'm.json')
 
         self.assertEqual(cmds, [])
         saved = json.loads((self.tmp / 'runtime' / 'native_session.json').read_text(encoding='utf-8'))
+        self.assertEqual(saved['pid'], 777)
         self.assertEqual(saved['hwnd'], 200)
-        self.assertTrue(saved['buttons_verified'])
+        self.assertEqual(saved['aggregation_mode'], 'fragment_sum')
 
     def test_p1_1_incomplete_repair_verifies_sources_before_mutating_state_and_p1_2_preserves_output_dir(self):
         import analysis_manager

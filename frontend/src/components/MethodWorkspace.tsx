@@ -31,13 +31,13 @@ const ROLE_META = [
     key: 'cell' as const,
     title: '细胞主体通道',
     color: '#e879f9',
-    desc: '建面并原生 Unify 后作为区室的掩膜边界。',
+    desc: '在 ROI 内建面（碎片体积直接求和），作为区室的掩膜边界。',
   },
   {
     key: 'compartment' as const,
     title: '细胞内区室通道',
     color: '#38bdf8',
-    desc: '在细胞主体掩膜内建面并 Unify，限定溶酶体等区室。',
+    desc: '在细胞主体掩膜内建面并直接汇总碎片体积，限定溶酶体等区室。',
   },
   {
     key: 'target' as const,
@@ -435,7 +435,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
             <li className="flex justify-between"><span>阈值模式</span><b className="font-mono-num">Absolute Intensity</b></li>
             <li className="flex justify-between"><span>自动阈值 / 背景扣除</span><b>关闭</b></li>
             <li className="flex justify-between"><span>Split Touching Objects</span><b>关闭</b></li>
-            <li className="flex justify-between"><span>原生 Unify</span><b>合并 1 对象 + 核验</b></li>
+            <li className="flex justify-between"><span>多碎片体积汇总</span><b>直接求和 + HDF5 核验</b></li>
           </ul>
         </div>
 

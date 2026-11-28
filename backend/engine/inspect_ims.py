@@ -40,7 +40,7 @@ def read_surfaces(path):
             if "SurfaceModelInfo" in group:
                 info = group["SurfaceModelInfo"]
                 row["objects"] = len(info)
-                row["saved_volume_sum"] = float(info["Volume"].sum())
+                row["saved_volume_sum"] = float(info["Volume"][:].astype("float64").sum())
             if not text:
                 row["parameters_available"] = False
                 result.append(row)

@@ -314,7 +314,6 @@ class V041Round2FixesTests(unittest.TestCase):
         cfg = {'imaris_install': str(self.tmp / 'imaris'), 'temp': str(self.tmp / 'runtime' / 'temp'), 'python_modern': sys.executable}
         with patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
              patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
-             patch('engine.session_profile.profile_status', return_value={'calibrated': True}), \
              patch('engine.native_paths.ensure_alias', return_value={}):
             with self.assertRaisesRegex(ValueError, '指纹'):
                 analysis_manager.start(skip_completed=False)
@@ -424,7 +423,6 @@ class V041Round2FixesTests(unittest.TestCase):
 
         with patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
              patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
-             patch('engine.session_profile.profile_status', return_value={'calibrated': True}), \
              patch('engine.native_paths.ensure_alias', return_value={}), \
              patch.object(analysis_manager, 'ensure_native_session', return_value=None), \
              patch.object(batch_runner, 'convert', side_effect=fake_convert), \
@@ -481,7 +479,6 @@ class V041Round2FixesTests(unittest.TestCase):
 
         with patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
              patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
-             patch('engine.session_profile.profile_status', return_value={'calibrated': True}), \
              patch('engine.native_paths.ensure_alias', return_value={}), \
              patch.object(analysis_manager, 'ensure_native_session', return_value=None), \
              patch.object(batch_runner, 'convert', side_effect=fake_convert), \
@@ -504,7 +501,6 @@ class V041Round2FixesTests(unittest.TestCase):
         ran_fields.clear()
         with patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
              patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
-             patch('engine.session_profile.profile_status', return_value={'calibrated': True}), \
              patch('engine.native_paths.ensure_alias', return_value={}), \
              patch.object(analysis_manager, 'ensure_native_session', return_value=None), \
              patch.object(batch_runner, 'convert', side_effect=fake_convert), \
@@ -535,15 +531,6 @@ class V041Round2FixesTests(unittest.TestCase):
         with patch.object(analysis_manager.local_env, 'load_config', return_value={'imaris_install': ''}), \
              patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=False):
             with self.assertRaisesRegex(ValueError, 'Imaris'):
-                analysis_manager.start(skip_completed=False, repair=True)
-
-        self.assertEqual(bs_file.read_bytes(), bs_before)
-        self.assertEqual(fv_file.read_bytes(), fv_before)
-
-        with patch.object(analysis_manager.local_env, 'load_config', return_value={'imaris_install': str(self.tmp)}), \
-             patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
-             patch('engine.session_profile.profile_status', return_value={'calibrated': False}):
-            with self.assertRaisesRegex(ValueError, '校准'):
                 analysis_manager.start(skip_completed=False, repair=True)
 
         self.assertEqual(bs_file.read_bytes(), bs_before)

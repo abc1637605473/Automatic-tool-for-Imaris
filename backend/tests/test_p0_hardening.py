@@ -18,27 +18,7 @@ import batch_runner
 import core
 import maintenance
 import sample_registry
-from engine import local_env, native_session, session_profile
-
-
-def _make_textured_pair(size=(600, 500), edit_pt=(120, 200), unify_pt=(180, 320), shift=(0, 0)):
-    im_b = Image.new('RGB', size, (28, 32, 38))
-    im_a = Image.new('RGB', size, (28, 32, 38))
-    dx, dy = shift
-    # Draw high-contrast asymmetric pattern at edit_pt and unify_pt (with optional shift on im_a)
-    for ox in range(-10, 11):
-        for oy in range(-10, 11):
-            val_b = 220 if (ox + 2 * oy) % 3 == 0 else 50
-            val_a = 230 if (2 * ox - oy) % 3 == 0 else 40
-            im_b.putpixel((edit_pt[0] + ox, edit_pt[1] + oy), (val_b, val_b, val_b))
-            im_a.putpixel((edit_pt[0] + dx + ox, edit_pt[1] + dy + oy), (val_a, val_a, val_a))
-    for ox in range(-28, 29):
-        for oy in range(-12, 13):
-            # Non-periodic asymmetric button shape (bar on left + diagonal block) so shift is unambiguous
-            lit = (-24 <= ox <= -12 and -6 <= oy <= 6) or (0 <= ox <= 10 and oy == ox // 2)
-            val = 240 if lit else 45
-            im_a.putpixel((unify_pt[0] + dx + ox, unify_pt[1] + dy + oy), (val, val, val))
-    return im_b, im_a
+from engine import local_env
 
 
 class P0HardeningTests(unittest.TestCase):
@@ -47,108 +27,12 @@ class P0HardeningTests(unittest.TestCase):
         self.root = self.sandbox / 'tool'
         self.data = self.root / 'data'
         self.data.mkdir(parents=True)
-        (self.root / 'runtime' / 'native_captures').mkdir(parents=True)
         (self.root / 'runtime' / 'temp').mkdir(parents=True)
         (self.root / 'outputs').mkdir(parents=True)
         self.enterContext(patch.object(core, 'ROOT', self.root))
         self.enterContext(patch.object(core, 'DATA', self.data))
-        self.enterContext(patch.object(session_profile, 'ROOT', self.root))
 
     # ---------------- P0-1 ----------------
-    def test_p0_1_blank_or_uniform_detection(self):
-        black = Image.new('RGB', (100, 100), (0, 0, 0))
-        white = Image.new('RGB', (100, 100), (255, 255, 255))
-        gray = Image.new('RGB', (100, 100), (30, 30, 30))
-        textured = Image.new('RGB', (100, 100), (30, 30, 30))
-        for x in range(20, 80):
-            textured.putpixel((x, 50), (240, 240, 240))
-        self.assertTrue(native_session._is_blank_or_uniform(black))
-        self.assertTrue(native_session._is_blank_or_uniform(white))
-        self.assertTrue(native_session._is_blank_or_uniform(gray))
-        self.assertFalse(native_session._is_blank_or_uniform(textured))
-
-    def test_p0_1_horizontal_shift_dy0_and_offset_application(self):
-        fake_imaris = self.sandbox / 'Imaris_10_1'
-        fake_imaris.mkdir()
-        fake_exe = fake_imaris / 'Imaris.exe'
-        fake_exe.write_bytes(b'MZ-imaris-10.1')
-
-        s = {'pid': 1234, 'hwnd': 555, 'client_size': [600, 500], 'dpi': 96}
-        before_path = self.root / 'runtime' / 'native_captures' / 'b.png'
-        after_path = self.root / 'runtime' / 'native_captures' / 'a.png'
-        im_b, im_a = _make_textured_pair(shift=(0, 0))
-        im_b.save(before_path)
-        im_a.save(after_path)
-
-        prof = session_profile.save_calibrated_profile(
-            s, before_path, after_path, [120, 200], [180, 320],
-            imaris_version='Imaris 10.1.0', imaris_install=str(fake_imaris),
-        )
-        self.assertIn('imaris_exe_mtime_ns', prof)
-        self.assertEqual(prof['imaris_exe_size'], len(b'MZ-imaris-10.1'))
-
-        # Now generate a capture shifted PURELY horizontally by +8 px (dy = 0)
-        _, im_shifted = _make_textured_pair(shift=(8, 0))
-        with patch.object(local_env, 'load_config', return_value={'imaris_install': str(fake_imaris)}), \
-             patch.object(session_profile, 'binding', return_value=dict(s)), \
-             patch.object(session_profile, 'capture', side_effect=lambda _s, p: im_shifted.save(p)), \
-             patch.object(session_profile.u, 'PostMessageW') as post_mock:
-            res = session_profile.verify_current(s['pid'], persist=False)
-            self.assertTrue(res['buttons_verified'])
-            self.assertEqual(res['edit_offset'], [8, 0])
-            self.assertEqual(res['unify_offset'], [8, 0])
-            self.assertEqual(res['edit'], [128, 200])
-            self.assertEqual(res['unify'], [188, 320])
-            post_mock.assert_not_called()
-
-    def test_p0_1_auto_restore_client_size_and_metadata_validation(self):
-        fake_imaris = self.sandbox / 'Imaris_10_1'
-        fake_imaris.mkdir()
-        fake_exe = fake_imaris / 'Imaris.exe'
-        fake_exe.write_bytes(b'MZ-v1')
-
-        s_cal = {'pid': 2000, 'hwnd': 888, 'client_size': [600, 500], 'dpi': 96}
-        s_drifted = {'pid': 2000, 'hwnd': 888, 'client_size': [580, 490], 'dpi': 96}
-        before_path = self.root / 'runtime' / 'native_captures' / 'b2.png'
-        after_path = self.root / 'runtime' / 'native_captures' / 'a2.png'
-        im_b, im_a = _make_textured_pair()
-        im_b.save(before_path)
-        im_a.save(after_path)
-        session_profile.save_calibrated_profile(
-            s_cal, before_path, after_path, [120, 200], [180, 320],
-            imaris_version='Imaris 10.1.0', imaris_install=str(fake_imaris),
-        )
-
-        # Auto-restore client size when DPI matches
-        with patch.object(local_env, 'load_config', return_value={'imaris_install': str(fake_imaris)}), \
-             patch.object(session_profile, 'binding', side_effect=[dict(s_drifted), dict(s_cal)]), \
-             patch.object(session_profile, 'restore_client_size', return_value=True) as restore_mock, \
-             patch.object(session_profile, 'capture', side_effect=lambda _s, p: im_a.save(p)):
-            res = session_profile.verify_current(s_cal['pid'], persist=False)
-            restore_mock.assert_called_once_with(888, 600, 500)
-            self.assertTrue(res['auto_restored_client_size'])
-
-        # Reject uniform gray capture
-        gray = Image.new('RGB', (600, 500), (35, 35, 35))
-        with patch.object(local_env, 'load_config', return_value={'imaris_install': str(fake_imaris)}), \
-             patch.object(session_profile, 'binding', return_value=dict(s_cal)), \
-             patch.object(session_profile, 'capture', side_effect=lambda _s, p: gray.save(p)):
-            with self.assertRaisesRegex(ValueError, '纯色/黑屏'):
-                session_profile.verify_current(s_cal['pid'], persist=False)
-
-        # Reject modified Imaris.exe fingerprint
-        fake_exe.write_bytes(b'MZ-v2-updated-binary')
-        with patch.object(local_env, 'load_config', return_value={'imaris_install': str(fake_imaris)}):
-            with self.assertRaisesRegex(ValueError, 'Imaris.exe 文件已更新'):
-                session_profile.verify_current(s_cal['pid'], persist=False)
-
-        # Reject different Imaris install path
-        other_imaris = self.sandbox / 'Imaris_other'
-        other_imaris.mkdir()
-        with patch.object(local_env, 'load_config', return_value={'imaris_install': str(other_imaris)}):
-            with self.assertRaisesRegex(ValueError, '安装路径与已校准档案不一致'):
-                session_profile.verify_current(s_cal['pid'], persist=False)
-
     def test_p0_1_keep_awake_flags(self):
         calls = []
         with patch('ctypes.windll.kernel32.SetThreadExecutionState', side_effect=lambda flags: calls.append(flags) or 1):
@@ -246,7 +130,7 @@ class P0HardeningTests(unittest.TestCase):
         res = maintenance.import_legacy_directory(str(legacy_root))
         self.assertEqual(res['copied_runs'], 1)
         self.assertEqual(res['copied_outputs'], 1)
-        self.assertTrue(res['copied_profile'])
+        self.assertFalse(res.get('copied_profile', False))
 
         # Migrated execution_manifest.json SHA-256 MUST stay unchanged while field_verified.json final_ims is rewritten
         # AND results[*].row MUST stay identical to execution_manifest.json so completion_recovery._verified_results passes!
@@ -269,7 +153,7 @@ class P0HardeningTests(unittest.TestCase):
         new_la = json.loads((self.data / 'latest_analysis.json').read_text(encoding='utf-8'))
         self.assertTrue(new_la['run_dir'].startswith(str(self.data.resolve())))
         self.assertTrue((self.root / 'outputs' / 'Proj_20261120_run1' / 'summary.xlsx').is_file())
-        self.assertTrue((self.root / 'runtime' / 'native_profile' / 'profile.json').is_file())
+        self.assertFalse((self.root / 'runtime' / 'native_profile' / 'profile.json').exists())
         self.assertTrue((self.data / 'resource_policy.json').is_file())
 
         # Undo restores previous latest_analysis absence

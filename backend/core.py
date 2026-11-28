@@ -963,7 +963,7 @@ def freeze(skip_paths=None, output_dir=None, project_snapshot=None):
                                 'alternative_source_fields':len(alternatives),
                                 'unreviewed_fields': sum(f['status']=='unreviewed' for f in s['fields']),
                                 'pending_rois': sum(r['decision']=='pending' for f in s['fields'] for r in f['rois'])},
-                    'note': '选区交接文件；本版本未执行 Imaris 建面、Unify 或体积统计。OIB 局部 Z 在转换映射核验前禁止提交。'}
+                    'note': '选区交接文件；本版本未执行 Imaris 建面或体积统计。OIB 局部 Z 在转换映射核验前禁止提交。'}
         if output_dir:
             manifest['output_batch'] = str(out)
         atomic_json(out / 'project_snapshot.json', snapshot)

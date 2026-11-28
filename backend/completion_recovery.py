@@ -258,7 +258,7 @@ def _verify_record_against_ims(final_path, record, manifest_obj):
                     or not math.isclose(float(s.get('smooth_um', -1)), spec['smooth_um'], rel_tol=0.0, abs_tol=1e-8)
                 ):
                     raise ValueError('[E_RECOVERY_IMS_SURFACE_MISMATCH] 主 IMS Surface 平滑参数与冻结方案不一致：' + name)
-            if 'objects' in st and (s.get('objects') not in (0, 1) or s.get('objects') != st.get('objects')):
+            if 'objects' in st and (not isinstance(s.get('objects'), int) or s['objects'] < 0 or s['objects'] != st.get('objects')):
                 raise ValueError('[E_RECOVERY_IMS_SURFACE_MISMATCH] 主 IMS Surface 对象数与核验记录不一致：' + name)
             if not math.isclose(float(s.get('saved_volume_sum', -1)), float(st['volume_um3']), rel_tol=1e-6, abs_tol=1e-6):
                 raise ValueError('[E_RECOVERY_IMS_SURFACE_MISMATCH] 主 IMS HDF5 真实体积与核验 JSON 不一致：' + name)

@@ -154,41 +154,6 @@ class XtCheckResilienceTests(unittest.TestCase):
         op_names = [name for name, _val in ops]
         self.assertLess(op_names.index('SetDataSet'), op_names.index('SetSurpassScene'))
 
-    def test_build_calibration_scene_sets_dataset_before_surpass_scene(self):
-        xt_worker, _lib, fake_imaris = _load_fake_xt_worker(self.tmp)
-        ops = []
-        scene_holder = {}
-        surf = _FakeSurface(pieces=2)
-
-        def make_scene():
-            sc = _FakeContainer(ops)
-            scene_holder['scene'] = sc
-            return sc
-
-        app = types.SimpleNamespace(
-            GetFactory=lambda: types.SimpleNamespace(
-                CreateDataSet=lambda: _FakeDataSet(ops),
-                CreateDataContainer=make_scene,
-            ),
-            GetDataSet=lambda: 'ds_active',
-            GetSurpassScene=lambda: scene_holder['scene'],
-            SetDataSet=lambda ds: ops.append(('SetDataSet', ds)),
-            SetSurpassScene=lambda sc: ops.append(('SetSurpassScene', sc.name)),
-            SetSurpassSelection=lambda s: ops.append(('SetSurpassSelection', s.name)),
-            GetImageProcessing=lambda: types.SimpleNamespace(
-                DetectSurfaces=lambda *_a: (ops.append(('DetectSurfaces', None)) or surf),
-            ),
-        )
-
-        with patch.object(xt_worker, 'Imaris', fake_imaris):
-            s, pieces = xt_worker._build_calibration_scene(app)
-
-        self.assertIs(s, surf)
-        self.assertEqual(pieces, 2)
-        op_names = [name for name, _val in ops]
-        self.assertLess(op_names.index('SetDataSet'), op_names.index('SetSurpassScene'))
-        self.assertLess(op_names.index('SetSurpassScene'), op_names.index('DetectSurfaces'))
-
     def test_xt_check_main_sets_dataset_before_detect_then_resets_idle(self):
         xt_worker, _lib, fake_imaris = _load_fake_xt_worker(self.tmp)
         ops = []
@@ -600,7 +565,6 @@ class XtCheckResilienceTests(unittest.TestCase):
             with patch.dict(analysis_manager.LIVE, {'running': False}, clear=True), \
                  patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
                  patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
-                 patch('engine.session_profile.profile_status', return_value={'calibrated': True}), \
                  patch('engine.native_paths.ensure_alias', return_value={}), \
                  patch.object(analysis_manager, '_verify_resumed_sources', return_value=None), \
                  patch.object(batch_runner, 'run', return_value={'complete': True}) as mock_run:

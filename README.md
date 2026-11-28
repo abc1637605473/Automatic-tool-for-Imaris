@@ -1,7 +1,7 @@
 # MOAB2 ROI Studio
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v0.4.1-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v0.5.0-green.svg)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%2B%20Imaris%2010.1-lightgrey.svg)](#%E8%BF%90%E8%A1%8C%E7%8E%AF%E5%A2%83%E8%A6%81%E6%B1%82--prerequisites)
 [![Python](https://img.shields.io/badge/Python-3.13%20%2F%203.7-3776AB.svg)](#%E8%BF%90%E8%A1%8C%E7%8E%AF%E5%A2%83%E8%A6%81%E6%B1%82--prerequisites)
 [![Frontend](https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript-61DAFB.svg)](#%E8%BF%90%E8%A1%8C%E7%8E%AF%E5%A2%83%E8%A6%81%E6%B1%82--prerequisites)
@@ -25,14 +25,14 @@
    ├─► 1. 样本治理与分组规则（层级：组别 → 小鼠 → 脑片 → 视野 / 按文件名自然排序）
    ├─► 2. 3D ROI 交互选区（1-based 闭区间体素坐标 + 全局 Z 策略 + 双通道 LUT 实时调光）
    ├─► 3. 串联掩膜建面（Cell → Compartment in Cell → Engulfed in Compartment vs. Total）
-   │        └─ 驱动本机 Imaris 10.1（Python 3.7 ImarisXT + 自校准 Edit/Unify 2→1 合并 + 2×2×2 内存释放）
-   ├─► 4. 独立 HDF5 回读核验（校验原始通道体素未改、ROI 边界、固定阈值、平滑、Unify 对象数与四阶段体积）
+   │        └─ 驱动本机 Imaris 10.1（纯 Python 3.7 ImarisXT：碎片体积求和 + NumPy ROI 局部掩膜 + 2×2×2 内存释放）
+   ├─► 4. 独立 HDF5 回读核验（校验原始通道体素未改、ROI 边界、固定阈值、平滑、多碎片对象数与四阶段体积之和）
    └─► 5. 原子级科研交付（总汇总 Excel + 按小鼠分册可折叠 Excel + 4 级汇总 CSV + 独立可读 .ims）
 ```
 
 每个 ROI 输出以下指标。
 
-- **吞噬相关 MOAB2 体积分数（%）**。在同一三维 ROI 内，对 IBA1 建面并原生 Unify，用其掩膜原始 CD68；再对掩膜内的 CD68 建面、Unify，用其掩膜原始 MOAB2。分子是最后一次掩膜后重新建面的 MOAB2 体积，分母是同一 ROI 内对原始 MOAB2 独立建面的体积。两者使用相同的 MOAB2 阈值和平滑参数。百分比为分子除以分母乘以 100。分母为零时，该 ROI 标为无效，百分比留空。该指标描述指定平滑与重新建面流程下的体积分数。
+- **吞噬相关 MOAB2 体积分数（%）**。在同一三维 ROI 内，对 IBA1 建面并在 ROI 局部框内掩膜原始 CD68；再对掩膜内的 CD68 建面并掩膜原始 MOAB2。各阶段均通过 ImarisXT `GetStatisticsByName('Volume')` 对 ROI 内全部碎片体积求和，消除原本依赖屏幕点击 `Edit/Unify` 带来的焦点、分辨率与界面漂移风险。分子是最后一次掩膜后重新建面的 MOAB2 体积，分母是同一 ROI 内对原始 MOAB2 独立建面的体积。两者使用相同的 MOAB2 阈值和平滑参数。百分比为分子除以分母乘以 100。分母为零时，该 ROI 标为无效，百分比留空。该指标描述指定平滑与重新建面流程下的体积分数。
 - **区室/细胞体积比**：`胞内区室（如 CD68）体积 / 细胞主体（如 IBA1）体积`（同步输出单 ROI 均值与加权体积比）
 - **四阶段绝对 3D 体积（`µm³`）**：各阶段 Surface 绝对体积与参数质控记录
 
@@ -54,7 +54,7 @@
 ## 核心特性 / Key Features
 
 - **科研数据可信闭环 / Verifiable Scientific Pipeline**：直接驱动 Imaris 10.1 原生建面内核锁定定量口径，并在每个视野保存后从输出 `.ims`（HDF5）独立回读核验原始通道体素完整性、ROI 边界、阈值、平滑参数与 Surface 体积；支持源图 SHA-256 指纹防错配。
-- **跨设备无痛校准 / Guided DPI Calibration**：内置引导式截图点选校准（`Edit` / `Unify`），补齐 ImarisXT 未开放的 `Edit/Unify` 表面合并接口，兼容 1080p / 2K / 高 DPI 缩放；支持 `MOAB2_DATA_DIR` 外置数据目录与旧版工程无损迁移。
+- **免校准纯接口全自动执行 / Calibration-Free ImarisXT Execution**：全面移除 `Edit / Unify` 屏幕坐标校准与模拟鼠标点击，所有建面（`fragment_sum` 碎片体积汇总）与 ROI 局部掩膜（`NumPy` 切片向量化）均通过原生 ImarisXT 接口完成，不受分辨率、DPI 缩放、锁屏或窗口遮挡影响；支持 `MOAB2_DATA_DIR` 外置数据目录与旧版工程无损迁移。
 - **并发与断电自愈 / Concurrency & Crash Resilience**：前端三路合并与操作级撤销保护，防止多标签页覆盖选区；后端原子 JSON 写入、`history/` 损坏自动回滚、按视野检查点断点续跑、磁盘/内存防爆保护及防休眠机制。
 - **安全本地服务 / Local-Only Security**：HTTP 服务严格绑定 `127.0.0.1`，具备 `Host`/`Origin`/CSP 校验与路径穿越拦截；不向外部上传任何科研图像或实验数据。
 
@@ -81,7 +81,7 @@ moab2-roi-tool/
     ├── batch_runner.py       # 逐视野队列执行、断点续跑与独立交付
     ├── completion_recovery.py# 完成后核验、修复与缺件重建
     ├── excel_delivery.py     # 纯 Python Excel（汇总 + 按鼠分册 + 参数质控）原子导出
-    ├── engine/               # Imaris 10.1 XT 交互、校准、转换与 HDF5 核验（兼容 Python 3.7+）
+    ├── engine/               # Imaris 10.1 XT 交互、环境绑定、转换与 HDF5 核验（兼容 Python 3.7+）
     ├── tests/                # 后端单元测试与回归测试
     └── web/                  # 预构建的前端静态产物（支持克隆后免 Node.js 直接运行后端）
 ```
@@ -106,7 +106,7 @@ moab2-roi-tool/
 1. 若 **Releases** 已提供便携包，下载对应版本的 `MOAB2_ROI_Tool_v*_Portable_*.zip`，并将 `Get-FileHash -Algorithm SHA256 压缩包路径` 的结果与同版本发布的校验值核对。仅提供源码时，使用下方的源码运行步骤。
 2. **解压前**右键 `.zip` → **属性** → 勾选底部的 **“解除锁定 (Unblock)”** → 确定后解压至非系统盘英文短路径（例如 `D:\MOAB2_ROI_Tool`）。
 3. 双击 **`启动选区工具.cmd`**，浏览器自动打开工作台。
-4. 进入 **“统计”** 页面，依次完成 **① Imaris 10.1 目录识别 → ② ImarisXT 自检 → ③ Edit / Unify 按钮校准** 即可开始分析。
+4. 进入 **“统计”** 页面，依次完成 **① Imaris 10.1 目录识别 → ② ImarisXT 通信自检** 即可开始分析（`v0.5.0` 起已移除屏幕校准步骤）。
 
 详细日常操作指引见 [backend/README.md](backend/README.md)。
 

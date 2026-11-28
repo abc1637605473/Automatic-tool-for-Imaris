@@ -31,15 +31,14 @@ APP_FILES = (
     "Select-Folder.ps1", "Start-Imaris-Local.ps1", "Start-Tool.ps1", "Stop-Tool.ps1",
     "启动选区工具.cmd", "停止选区工具.cmd", "恢复Imaris默认缓存设置.cmd",
     "engine/calibration.py", "engine/convert_cli.py", "engine/inspect_ims.py",
-    "engine/local_env.py", "engine/native_paths.py", "engine/native_session.py",
-    "engine/output_route.py", "engine/prepare_run.py", "engine/session_profile.py",
+    "engine/local_env.py", "engine/native_paths.py",
+    "engine/output_route.py", "engine/prepare_run.py",
     "engine/verify_run.py", "engine/xt_worker.py",
 )
 EMPTY_DIRS = (
     "data", "inputs", "logs", "outputs", "results", "work",
     "runtime/cache/imaris_arena", "runtime/cache/imaris_data",
-    "runtime/native_captures", "runtime/native_profile", "runtime/pip-cache",
-    "runtime/registry_backup", "runtime/temp",
+    "runtime/pip-cache", "runtime/registry_backup", "runtime/temp",
 )
 EMBEDDED = {
     "python313": ("3.13.17", "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38"),
@@ -48,6 +47,7 @@ EMBEDDED = {
 WEB_ASSET = re.compile(r"assets/index-[A-Za-z0-9_-]+\.(?:js|css)")
 PIP_REQUIREMENT = re.compile(r"([A-Za-z0-9_.-]+)==([A-Za-z0-9_.-]+)")
 PACKAGE_LOCK = BACKEND / "portable-requirements.txt"
+PACKAGE_LOCK_PY37 = BACKEND / "portable-requirements-py37.txt"
 
 
 def sha256(stream):
@@ -135,6 +135,8 @@ def stage_python(runtime, scratch, sources):
     # Start-Tool uses the embedded interpreter for imports from the tool root.
     pth = runtime / "python313" / "python313._pth"
     pth.write_text("python313.zip\n.\n..\\..\n..\\deps\n", encoding="ascii")
+    pth37 = runtime / "python37" / "python37._pth"
+    pth37.write_text("python37.zip\n.\n..\\deps37\n", encoding="ascii")
 
 
 def canonical_name(name):
@@ -188,6 +190,26 @@ def stage_dependencies(runtime, scratch, sources):
         licenses.append(f"- {name} {dist.version}: " + ", ".join(f"`runtime/deps/{path}`" for path in notices))
     if installed != expected:
         raise ValueError("Installed Python wheels do not match the portable requirements lock.")
+    deps37 = runtime / "deps37"
+    expected37 = requirements(PACKAGE_LOCK_PY37, hashed=True)
+    subprocess.run([
+        sys.executable, "-B", "-I", "-m", "pip", "--disable-pip-version-check", "--no-cache-dir",
+        "install", "--platform", "win_amd64", "--python-version", "37", "--implementation", "cp", "--abi", "cp37m",
+        "--ignore-installed", "--only-binary=:all:", "--no-deps", "--require-hashes",
+        "--no-compile", "--target", str(deps37), *indexes, "-r", str(PACKAGE_LOCK_PY37),
+    ], env=env, cwd=scratch, check=True)
+    installed37 = {}
+    for dist in distributions(path=[str(deps37)]):
+        name = canonical_name(dist.metadata["Name"])
+        installed37[name] = dist.version
+        notices = sorted(str(path) for path in (dist.files or ()) if path.parts[0].endswith(".dist-info")
+                         and ("licenses" in path.parts or re.match(r"licen[cs]e|copying|notice", path.name, re.I))
+                         and dist.locate_file(path).is_file())
+        if not notices:
+            raise ValueError(f"Missing license text for py37 {name} {dist.version}.")
+        licenses.append(f"- {name} {dist.version} (py37): " + ", ".join(f"`runtime/deps37/{path}`" for path in notices))
+    if installed37 != expected37:
+        raise ValueError("Installed Python 3.7 wheels do not match portable-requirements-py37.txt.")
     (runtime.parent / "THIRD_PARTY_LICENSES.md").write_text(
         "# Third-party notices\n\n"
         "- Browser bundle: `web/THIRD_PARTY_LICENSES.txt`\n"
@@ -269,7 +291,7 @@ def build(output, sources):
         stage_python(runtime, scratch, sources)
         stage_dependencies(runtime, scratch, sources)
         for version in ("python313", "python37"):
-            smoke_test = "import core, nd2, openpyxl" if version == "python313" else "import ctypes, json, pathlib; assert __import__('sys').version_info[:2] == (3, 7)"
+            smoke_test = "import core, nd2, openpyxl" if version == "python313" else "import ctypes, json, pathlib, numpy; assert __import__('sys').version_info[:2] == (3, 7)"
             subprocess.run([runtime / version / "python.exe", "-B", "-X", "utf8", "-c", smoke_test],
                            cwd=stage, check=True)
         pending = scratch / "release.zip"

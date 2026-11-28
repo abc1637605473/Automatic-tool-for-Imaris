@@ -1,7 +1,5 @@
 import type {
   BackendAnalysisStatus,
-  BackendCalEditResult,
-  BackendCalStartResult,
   BackendDeletePreviewPlan,
   BackendDirectoriesConfig,
   BackendDirectory,
@@ -202,7 +200,7 @@ export const api = {
   openAnalysisOutput: (run: string | null) =>
     request<{ path: string }>('/api/analysis/open', { run }),
 
-  // Environment & Calibration
+  // Environment
   getEnvironment: () => request<BackendEnvironmentStatus>('/api/environment'),
   pickImarisPath: () =>
     request<{ cancelled?: boolean; path?: string; imaris_install?: string }>(
@@ -217,12 +215,6 @@ export const api = {
       {},
       options
     ),
-  calibrateStart: (options?: RunJobOptions) =>
-    runJob<BackendCalStartResult>('/api/environment/calibrate-start', {}, options),
-  calibrateEdit: (x: number, y: number, signal?: AbortSignal) =>
-    request<BackendCalEditResult>('/api/environment/calibrate-edit', { x, y }, signal),
-  calibrateUnify: (x: number, y: number, options?: RunJobOptions) =>
-    runJob<{ calibrated: boolean; passed: boolean }>('/api/environment/calibrate-unify', { x, y }, options),
   restoreRegistry: () => request<{ restored: boolean; message: string }>('/api/environment/restore-registry', {}),
 
   // Resources

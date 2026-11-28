@@ -197,20 +197,6 @@ def _get_environment(_handler, _qs):
     return calibration.environment_status()
 
 
-@get_route('/api/environment/cal-image')
-def _get_cal_image(handler, qs):
-    name = qs.get('name', [''])[0]
-    if name not in ('cal_step1.png', 'cal_step2.png', 'cal_step1_panel.png', 'cal_step2_panel.png'):
-        handler.json({'error': '[E_CAL_IMAGE] 未知校准截图名称'}, 404)
-        return None
-    img = (ROOT / 'runtime/native_captures' / name).resolve()
-    if not img.is_file():
-        handler.json({'error': '[E_CAL_IMAGE] 校准截图尚未生成'}, 404)
-        return None
-    handler.send_bytes(img.read_bytes(), 'image/png')
-    return None
-
-
 @get_route('/api/jobs')
 def _get_jobs(_handler, qs):
     jid = qs.get('id', [''])[0]
@@ -525,24 +511,6 @@ def _post_env_pick_imaris(_handler, _obj):
 @requires_idle('统计运行中，请先停止后再自检')
 def _post_env_xt_check(_handler, _obj):
     return job_submit(calibration.run_xt_check, pool='imaris')
-
-
-@post_route('/api/environment/calibrate-start')
-@requires_idle('统计运行中，请先停止后再校准')
-def _post_env_calibrate_start(_handler, _obj):
-    return job_submit(calibration.start_calibration, pool='imaris')
-
-
-@post_route('/api/environment/calibrate-edit')
-@requires_idle('统计运行中，请先停止后再校准')
-def _post_env_calibrate_edit(_handler, obj):
-    return calibration.click_edit_step(obj['x'], obj['y'])
-
-
-@post_route('/api/environment/calibrate-unify')
-@requires_idle('统计运行中，请先停止后再校准')
-def _post_env_calibrate_unify(_handler, obj):
-    return job_submit(lambda: calibration.click_unify_step(obj['x'], obj['y']), pool='imaris')
 
 
 @post_route('/api/environment/restore-registry')

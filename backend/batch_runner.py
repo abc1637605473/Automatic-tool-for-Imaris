@@ -666,14 +666,14 @@ def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None)
                     state['resources'] = snap
                     _live_update(live, live_lock, resources=snap)
                     problems = resources.violations(snap, state['policy'])
-                    if problems and mode in ('run', 'prepare', 'unify-preflight'):
+                    if problems and mode == 'run':
                         state['resource_stop_reason'] = problems
                         (parent / 'STOP_REQUESTED').touch()
                         (job / 'STOP_REQUESTED').touch()
                         stop_time = stop_time or now
                     update(parent, state)
                     sampled = now
-                if not stop_time and mode in ('run', 'prepare', 'unify-preflight', 'release') and (now - last_activity >= min(STALL_TIMEOUT_SEC, STALL_HARD_TIMEOUT_SEC) or now - sampled < 0.3):
+                if not stop_time and mode in ('run', 'release') and (now - last_activity >= min(STALL_TIMEOUT_SEC, STALL_HARD_TIMEOUT_SEC) or now - sampled < 0.3):
                     cur_markers = _job_activity_markers(job)
                     if cur_markers != last_markers:
                         last_markers = cur_markers

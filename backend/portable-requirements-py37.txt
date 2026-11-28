@@ -1,0 +1,2 @@
+# Windows x64 CPython 3.7 wheel hashes (PyPI).
+numpy==1.21.6  --hash=sha256:bcb238c9c96c00d3085b264e5c1a1207672577b93fa666c3b14a45240b14123a

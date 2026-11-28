@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Play,
   Square,
-  Crosshair,
   CheckCircle2,
   FileSpreadsheet,
   FolderOutput,
@@ -81,7 +80,6 @@ interface AnalysisWorkspaceProps {
   onPickImarisPath: () => Promise<void>
   onSaveImarisPath: (path: string) => Promise<void>
   onRunXtCheck: () => Promise<void>
-  onOpenCalibration: () => void
   onRestoreRegistry: () => Promise<void>
   onJumpToField: (id: string) => void
   onOpenDrawer: (d: DrawerType) => void
@@ -205,7 +203,6 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
   onPickImarisPath,
   onSaveImarisPath,
   onRunXtCheck,
-  onOpenCalibration,
   onRestoreRegistry,
   onJumpToField,
   onOpenDrawer,
@@ -248,9 +245,7 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
   )
   const imarisFound = !!imarisEnv?.imaris_found
   const xtOk = !!imarisEnv?.xt?.xt_ok
-  const calOk = !!imarisEnv?.calibration?.calibrated
-  const calMismatch = imarisEnv?.calibration?.layout_matches === false
-  const envReady = imarisFound && xtOk && calOk && !calMismatch
+  const envReady = imarisFound && xtOk
 
   const results = analysis?.results ?? EMPTY_RESULTS
   const validResults = useMemo(() => results.filter((r) => r.valid), [results])
@@ -396,7 +391,7 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
     if (latestStatus === 'failed') return '批次执行停止，检查点与已核验视野已保留'
     if (latestStatus === 'stopped') return '已安全停止，可随时继续执行剩余视野'
     if (latestStatus === 'queued') return '选区已冻结，等待启动 Imaris 统计'
-    if (!envReady) return '本机环境尚未全部通过验证：请完成下方 Imaris 路径 / XT 自检 / Unify 校准'
+    if (!envReady) return '本机环境尚未全部通过验证：请完成下方 Imaris 路径配置与 ImarisXT 自检'
     return '就绪 · 本机 Imaris 10.1 环境已验证，可启动批量统计'
   }, [isRunning, analysis, latestStatus, envReady])
 
@@ -758,7 +753,7 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
         </div>
       </div>
 
-      {/* ================= Full 3-Step Lab PC Verification & Calibration Center ================= */}
+      {/* ================= 2-Step Lab PC Environment & XT Verification Center ================= */}
       <div
         className="p-4 rounded-xl border space-y-3.5"
         style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-hairline)' }}
@@ -767,7 +762,7 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
           <div className="flex flex-wrap items-center gap-2.5">
             <h3 className="text-[14px] font-semibold flex items-center gap-2">
               <MonitorSmartphone className="w-4 h-4 text-indigo-500" />
-              Imaris 10.1 本机环境部署与校准（新电脑 / 换屏必检）
+              Imaris 10.1 本机环境部署与自检（多碎片体积直接求和，免按钮校准）
             </h3>
             {imarisEnv && (
               <span
@@ -801,8 +796,8 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* 3 Actionable Setup Steps Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+        {/* 2 Actionable Setup Steps Grid */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           {/* Step 1: Imaris 10.1 Install Directory */}
           <div
             className="p-3.5 rounded-xl border flex flex-col justify-between gap-3"
@@ -925,57 +920,6 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
             >
               {xtChecking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <PlugZap className="w-3.5 h-3.5" />}
               {xtChecking ? '正在探测 ImarisXT 接口…' : '执行 ImarisXT 自检'}
-            </button>
-          </div>
-
-          {/* Step 3: Edit / Unify Calibration */}
-          <div
-            className="p-3.5 rounded-xl border flex flex-col justify-between gap-3"
-            style={{
-              background: 'var(--bg-subtle)',
-              borderColor: calOk && !calMismatch ? 'var(--border-hairline)' : 'rgba(245,158,11,0.45)',
-            }}
-          >
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[12.5px] font-semibold">③ Edit / Unify 按钮校准</span>
-                <span
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium"
-                  style={{
-                    background: calOk && !calMismatch ? 'var(--ok-soft)' : 'var(--warn-soft)',
-                    color: calOk && !calMismatch ? 'var(--ok)' : 'var(--warn)',
-                  }}
-                >
-                  {calOk && !calMismatch ? <CheckCircle2 className="w-3 h-3" /> : <AlertTriangle className="w-3 h-3" />}
-                  {!calOk ? '未校准' : calMismatch ? 'DPI/尺寸变更' : '2→1 已实测'}
-                </span>
-              </div>
-              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                新电脑或更改屏幕缩放后，在实景截图中点两下定位 Edit 铅笔与 Unify 按钮并做 2→1 实测。
-              </p>
-              <div
-                className="p-2 rounded-lg border text-[11px] font-mono-num"
-                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-hairline)' }}
-              >
-                {calOk ? (
-                  <span style={{ color: calMismatch ? 'var(--warn)' : 'var(--ok)' }}>
-                    {imarisEnv?.calibration.client_size?.join('×') || '—'} · {imarisEnv?.calibration.dpi ?? '—'} DPI
-                    {imarisEnv?.calibration.imaris_version ? ` · ${imarisEnv.calibration.imaris_version}` : ''}
-                    {calMismatch ? '（当前窗口/版本不匹配，请重校准）' : ''}
-                  </span>
-                ) : (
-                  <span style={{ color: 'var(--text-muted)' }}>尚未校准本机按钮坐标（首次必做）</span>
-                )}
-              </div>
-            </div>
-            <button
-              disabled={isRunning}
-              onClick={onOpenCalibration}
-              className="w-full flex items-center justify-center gap-1.5 h-8 rounded-lg text-[12px] font-medium text-white disabled:opacity-50"
-              style={{ background: 'var(--accent)' }}
-            >
-              <Crosshair className="w-3.5 h-3.5" />
-              {calOk ? '重新校准 Edit / Unify' : '启动点选校准向导'}
             </button>
           </div>
         </div>

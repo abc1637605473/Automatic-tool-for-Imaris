@@ -466,23 +466,8 @@ def import_legacy_directory(source_path: str):
                         import_warnings.append('历史交付物 %s 复制失败：%s' % (out_entry.name, exc))
                         continue
 
-            # 5. Migrate runtime/native_profile/ calibration anchors if target is uncalibrated
-            legacy_prof = legacy_root / 'runtime' / 'native_profile'
-            target_prof = core.ROOT / 'runtime' / 'native_profile'
-            req_prof = ('profile.json', 'edit_inactive.png', 'edit_active.png', 'unify_label.png')
-            if (
-                legacy_prof.is_dir()
-                and legacy_prof.resolve() != target_prof.resolve()
-                and not (target_prof / 'profile.json').is_file()
-                and all((legacy_prof / fn).is_file() for fn in req_prof)
-            ):
-                try:
-                    target_prof.mkdir(parents=True, exist_ok=True)
-                    for fn in req_prof:
-                        shutil.copy2(legacy_prof / fn, target_prof / fn)
-                    copied_profile = True
-                except OSError:
-                    copied_profile = False
+            # Legacy runtime/native_profile/ calibration anchors are no longer needed in fragment-sum mode.
+            copied_profile = False
 
         committed = core.commit(base)
         core.atomic_json(core.DATA / 'directories.json', incoming_dirs)

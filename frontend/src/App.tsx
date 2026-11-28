@@ -47,7 +47,6 @@ import { DataWorkspace } from './components/DataWorkspace'
 import { MethodWorkspace } from './components/MethodWorkspace'
 import { AnalysisWorkspace } from './components/AnalysisWorkspace'
 import { SlideDrawer } from './components/SlideDrawer'
-import { CalibrationModal } from './components/CalibrationModal'
 import { DirectoryImportModal } from './components/DirectoryImportModal'
 import { BottomTelemetryDrawer } from './components/BottomTelemetryDrawer'
 
@@ -68,7 +67,6 @@ export default function App() {
   const [commandOpen, setCommandOpen] = useState(false)
   const [drawer, setDrawer] = useState<DrawerType>(null)
   const [directoryModalOpen, setDirectoryModalOpen] = useState(false)
-  const [calibrationOpen, setCalibrationOpen] = useState(false)
 
   // Real Backend State
   const [bootLoading, setBootLoading] = useState(true)
@@ -1939,7 +1937,6 @@ export default function App() {
               onPickImarisPath={handlePickImarisPath}
               onSaveImarisPath={handleSaveImarisPath}
               onRunXtCheck={handleRunXtCheck}
-              onOpenCalibration={() => setCalibrationOpen(true)}
               onRestoreRegistry={handleRestoreRegistry}
               onJumpToField={(id) => {
                 handleSelectField(id)
@@ -1984,10 +1981,6 @@ export default function App() {
           refreshDirectories().catch(() => {})
           setDirectoryModalOpen(true)
         }}
-        onOpenCalibration={() => {
-          setActiveTab('analysis')
-          setCalibrationOpen(true)
-        }}
         onStartBatch={() => {
           setActiveTab('analysis')
           handleStartBatch(true, '').catch(handleError)
@@ -2029,16 +2022,6 @@ export default function App() {
         onImportPaths={handleImportPaths}
         onToast={showToast}
         onError={handleError}
-      />
-
-      <CalibrationModal
-        open={calibrationOpen}
-        onClose={() => setCalibrationOpen(false)}
-        onComplete={async () => {
-          await refreshEnvironment()
-          pushLog('PASS', 'Imaris Edit / Unify 2→1 实测校准通过')
-        }}
-        onToast={showToast}
       />
 
       {/* Delete Fields Confirmation Modal */}

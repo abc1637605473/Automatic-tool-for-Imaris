@@ -1,17 +1,14 @@
-"""Python 3.7 ImarisXT worker. Native Unify is triggered only in a verified session."""
+"""Python 3.7 ImarisXT worker (fragment-sum volume aggregation, ROI-scoped masking)."""
 import argparse
-import ctypes
 import datetime
 import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import traceback
 import uuid
-from ctypes import wintypes
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +24,13 @@ for key in ('TEMP', 'TMP'):
 if not local_env.is_valid_imaris_install(CFG.get('imaris_install')):
     raise RuntimeError('[E_IMARIS_PATH] 未配置有效的 Imaris 10.1 安装目录，请先在统计页面设置 Imaris 路径')
 os.environ['PATH'] = CFG['imaris_install'] + os.pathsep + os.environ.get('PATH', '')
+_DEPS37 = ROOT / 'runtime' / 'deps37'
+if _DEPS37.is_dir() and str(_DEPS37) not in sys.path:
+    sys.path.insert(0, str(_DEPS37))
+try:
+    import numpy as np
+except ImportError:
+    np = None
 sys.path.insert(0, str(Path(CFG['imaris_install']) / 'XT' / 'python3'))
 sys.path.insert(0, str(Path(CFG['imaris_install']) / 'XT' / 'python3' / 'private'))
 import ImarisLib
@@ -189,118 +193,12 @@ def _reset_idle_scene(app, detach_file=False):
     return None
 
 
-def click(session, point):
-    u = ctypes.windll.user32
-    u.SetProcessDPIAware()
-    h = int(session['hwnd'])
-    if not u.IsWindow(h) or u.IsIconic(h):
-        raise RuntimeError('[E_WIN_MINIMIZED] Imaris 窗口不可用或已最小化，请保持主窗口展开可见')
-    pid = wintypes.DWORD()
-    u.GetWindowThreadProcessId(h, ctypes.byref(pid))
-    if pid.value != session['pid']:
-        raise RuntimeError('[E_WIN_PID_CHANGED] Imaris 窗口进程 PID 已变更，请重新核验会话')
-    r = wintypes.RECT()
-    u.GetClientRect(h, ctypes.byref(r))
-    if [r.right, r.bottom] != session['client_size']:
-        raise RuntimeError('[E_WIN_LAYOUT_CHANGED] Imaris 窗口尺寸已变更，请恢复窗口大小或重新校准')
-    if u.GetDpiForWindow(h) != session['dpi']:
-        raise RuntimeError('[E_WIN_DPI_CHANGED] 显示器 DPI 缩放已变更，请重新校准 Edit / Unify 按钮')
-    x, y = point
-    if not 0 <= x < r.right or not 0 <= y < r.bottom:
-        raise ValueError('[E_WIN_POINT_OOB] 按钮点击坐标超出 Imaris 窗口客户区范围')
-    lp = (y << 16) | x
-    if not u.PostMessageW(h, 0x201, 1, lp) or not u.PostMessageW(h, 0x202, 0, lp):
-        raise RuntimeError('[E_WIN_CLICK_FAILED] 向 Imaris 发送鼠标点击消息失败，请确认未以管理员身份单独启动 Imaris')
-
-
-def _valid_xy_point(value):
-    return (
-        isinstance(value, (list, tuple))
-        and len(value) == 2
-        and all(type(v) is int for v in value)
-    )
-
-
-def _apply_checked_session(session, stdout_bytes):
-    """Apply refreshed coordinates/window info from session_profile.py --check-only stdout."""
-    text = (stdout_bytes or b'').decode('utf-8', 'replace').strip()
-    if not text:
-        return session
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        return session
-    if not isinstance(parsed, dict):
-        return session
-    for pt_key in ('edit', 'unify', 'client_size'):
-        val = parsed.get(pt_key)
-        if _valid_xy_point(val):
-            session[pt_key] = list(val)
-    hwnd_val = parsed.get('hwnd')
-    if type(hwnd_val) is int and hwnd_val:
-        session['hwnd'] = hwnd_val
-    return session
-
-
-def unify(app, s, out, session, allow_preflight=False):
-    pieces = s.GetNumberOfSurfaces()
-    if pieces < 2:
-        return pieces
-    if not session.get('buttons_verified') and not allow_preflight:
-        raise RuntimeError('[E_UNIFY_UNVERIFIED] 本次会话尚未验证 Edit / Unify 原生按钮')
-    app.SetSurpassSelection(s)
-    s.SetSelectedIndices(list(range(pieces)))
-    if list(s.GetSelectedIndices()) != list(range(pieces)):
-        raise RuntimeError('[E_UNIFY_SELECT] 无法在 Imaris 中全选 Surface 碎片')
-    if (ROOT / 'runtime/native_profile/profile.json').exists():
-        try:
-            guard = subprocess.run(
-                [CFG['python_modern'], '-B', '-X', 'utf8', str(ROOT / 'engine/session_profile.py'), str(session['pid']), '--check-only'],
-                cwd=str(ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=30,
-            )
-        except subprocess.TimeoutExpired:
-            raise RuntimeError('[E_UNIFY_GUARD_TIMEOUT] 点击前按钮实时校验超时（超过 30 秒），请检查 Imaris 窗口是否卡死或被遮挡')
-        if guard.returncode:
-            err_detail = ((guard.stdout or b'') + b'\n' + (guard.stderr or b'')).decode('utf-8', 'replace').strip()
-            raise RuntimeError('[E_UNIFY_GUARD] 点击前按钮实时校验未通过：' + err_detail)
-        _apply_checked_session(session, guard.stdout)
-    current_file = app.GetCurrentFileName()
-    click(session, session['edit'])
-    time.sleep(0.25)
-    click(session, session['unify'])
-    heartbeat(out, 'UNIFY_CLICKED', surface=s.GetName(), pieces_before=pieces)
-    end = time.time() + 45
-    while time.time() < end:
-        if app.GetCurrentFileName() != current_file:
-            raise RuntimeError('[E_UNIFY_FILE_CHANGED] 执行 Unify 期间 Imaris 当前打开文件发生变化')
-        if s.GetNumberOfSurfaces() == 1:
-            time.sleep(0.25)
-            event(
-                out,
-                'NATIVE_UNIFY_API_VERIFIED',
-                surface=s.GetName(),
-                pieces_before=pieces,
-                objects_after=1,
-                pid=session['pid'],
-                hwnd=session['hwnd'],
-            )
-            s.SetSelectedIndices([])
-            return pieces
-        time.sleep(0.15)
-    raise RuntimeError('[E_UNIFY_TIMEOUT] 原生 Unify 在 45 秒内未合并为 1 个对象（请勿遮挡 Imaris 面板或重新校准）：' + s.GetName())
-
-
 def _norm_vol_unit(unit_text):
     return str(unit_text or '').strip().replace('\u00b3', '^3').replace('\u03bc', '\u00b5')
 
 
 def measure(s, app=None):
-    n = s.GetNumberOfSurfaces()
-    if n > 1:
-        raise ValueError('[E_UNIFY_INCOMPLETE] Unify 合并未完成，当前对象碎片数仍为 %d' % n)
+    n = int(s.GetNumberOfSurfaces())
     if n == 0:
         return {'objects': 0, 'volume_um3': 0.0, 'unit': 'um^3'}
     ds_unit = ''
@@ -314,19 +212,21 @@ def measure(s, app=None):
     valid_units = {'um^3', '\u00b5m^3', ''}
     st = None
     norm_units = []
-    # Imaris may take a brief moment to recompute statistics right after Unify merges many pieces.
     for _ in range(25):
         st = s.GetStatisticsByName('Volume')
-        norm_units = [_norm_vol_unit(u) for u in getattr(st, 'mUnits', [])]
-        if len(st.mValues) == 1 and set(norm_units).issubset(valid_units):
-            return {'objects': n, 'volume_um3': st.mValues[0], 'unit': st.mUnits[0] or 'um^3'}
+        vals = list(getattr(st, 'mValues', []) or [])
+        units = list(getattr(st, 'mUnits', []) or [])
+        norm_units = [_norm_vol_unit(u) for u in units]
+        if len(vals) == n and set(norm_units).issubset(valid_units):
+            return {'objects': n, 'volume_um3': float(sum(vals)), 'unit': (units[0] if units else 'um^3') or 'um^3'}
         time.sleep(0.25)
     # Fallback: scan full statistics table in case GetStatisticsByName lagged or localized.
     all_st = s.GetStatistics()
     vol_vals = [v for name, v in zip(all_st.mNames, all_st.mValues) if name in ('Volume', '体积')]
-    vol_units = [_norm_vol_unit(u) for name, u in zip(all_st.mNames, all_st.mUnits) if name in ('Volume', '体积')]
-    if len(vol_vals) == 1 and set(vol_units).issubset(valid_units):
-        return {'objects': n, 'volume_um3': vol_vals[0], 'unit': vol_units[0] or 'um^3'}
+    vol_units_raw = [u for name, u in zip(all_st.mNames, all_st.mUnits) if name in ('Volume', '体积')]
+    vol_units = [_norm_vol_unit(u) for u in vol_units_raw]
+    if len(vol_vals) == n and set(vol_units).issubset(valid_units):
+        return {'objects': n, 'volume_um3': float(sum(vol_vals)), 'unit': (vol_units_raw[0] if vol_units_raw else 'um^3') or 'um^3'}
     avail = sorted(set(getattr(all_st, 'mNames', [])))[:20]
     raise ValueError(
         '[E_XT_VOLUME_STATS] 读取原生 Volume 体积统计异常（对象数=%s，返回值数量=%s，单位=%s，兜底数量=%s，图像单位=%r，可用统计项=%s）'
@@ -341,13 +241,38 @@ def detect(app, name, channel, threshold, smooth, roi):
     s = app.GetImageProcessing().DetectSurfaces(app.GetDataSet(), roi_api(roi), channel - 1, smooth, 0, False, threshold, '')
     s.SetName(name)
     app.GetSurpassScene().AddChild(s, -1)
-    app.SetSurpassSelection(s)
-    s.SetSelectedIndices(list(range(s.GetNumberOfSurfaces())))
     return s
 
 
-def mask(app, s, source, target, name, out=None):
-    """Z-slice streaming mask to stay well within 8 GB RAM on lab PCs."""
+def _as_bytes(seq):
+    if isinstance(seq, (bytes, bytearray)):
+        return seq
+    if isinstance(seq, str):
+        return seq.encode('latin-1')
+    return bytes((v if isinstance(v, int) else ord(v)) for v in seq)
+
+
+def _apply_mask_slice(raw_z, mv_z, kind):
+    if np is not None:
+        mv_arr = np.frombuffer(_as_bytes(mv_z), dtype=np.uint8)
+        if kind == 'eTypeUInt8':
+            raw_arr = np.frombuffer(_as_bytes(raw_z), dtype=np.uint8)
+            return np.where(mv_arr != 0, raw_arr, 0).astype(np.uint8, copy=False).tobytes()
+        if kind == 'eTypeUInt16':
+            raw_arr = np.asarray(raw_z, dtype=np.uint16)
+            return np.where(mv_arr != 0, raw_arr, 0).tolist()
+        if kind == 'eTypeFloat':
+            raw_arr = np.asarray(raw_z, dtype=np.float32)
+            return np.where(mv_arr != 0, raw_arr, 0.0).tolist()
+    mv_bytes = _as_bytes(mv_z)
+    if kind == 'eTypeUInt8':
+        raw_bytes = _as_bytes(raw_z)
+        return bytes(rv if mb else 0 for rv, mb in zip(raw_bytes, mv_bytes))
+    return [v if mb else 0 for v, mb in zip(raw_z, mv_bytes)]
+
+
+def mask(app, s, source, target, name, out=None, roi=None):
+    """Z-slice streaming mask (ROI-scoped when roi is provided, vectorized with NumPy when available)."""
     ds = app.GetDataSet()
     kind = str(ds.GetType())
     funcs = {'eTypeUInt8': ('Bytes', 'Bytes'), 'eTypeUInt16': ('Shorts', 'Shorts'), 'eTypeFloat': ('Floats', 'Floats')}
@@ -356,28 +281,57 @@ def mask(app, s, source, target, name, out=None):
     get_type, set_type = funcs[kind]
     sx, sy, sz = dimensions(ds)
     has_obj = s.GetNumberOfSurfaces() > 0
+
+    use_roi = False
+    if isinstance(roi, (list, tuple)) and len(roi) == 6:
+        x0, x1, y0, y1, z0, z1 = [int(v) for v in roi]
+        if 1 <= x0 <= x1 <= sx and 1 <= y0 <= y1 <= sy and 1 <= z0 <= z1 <= sz:
+            use_roi = True
+
+    if use_roi:
+        ox, oy, oz = x0 - 1, y0 - 1, z0 - 1
+        nx, ny, nz = x1 - x0 + 1, y1 - y0 + 1, z1 - z0 + 1
+    else:
+        ox, oy, oz = 0, 0, 0
+        nx, ny, nz = sx, sy, sz
+
     m = None
     try:
         if has_obj:
             time.sleep(0.05)
-            ext = [getattr(ds, 'GetExtend' + b + a)() for b in ('Min', 'Max') for a in 'XYZ']
-            m = s.GetMask(*(ext + [sx, sy, sz, 0]))
+            ext_min_x, ext_max_x = ds.GetExtendMinX(), ds.GetExtendMaxX()
+            ext_min_y, ext_max_y = ds.GetExtendMinY(), ds.GetExtendMaxY()
+            ext_min_z, ext_max_z = ds.GetExtendMinZ(), ds.GetExtendMaxZ()
+            if use_roi:
+                vx = (ext_max_x - ext_min_x) / float(sx)
+                vy = (ext_max_y - ext_min_y) / float(sy)
+                vz = (ext_max_z - ext_min_z) / float(sz)
+                box = [
+                    ext_min_x + ox * vx,
+                    ext_min_y + oy * vy,
+                    ext_min_z + oz * vz,
+                    ext_min_x + x1 * vx,
+                    ext_min_y + y1 * vy,
+                    ext_min_z + z1 * vz,
+                ]
+            else:
+                box = [ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z]
+            m = s.GetMask(*(box + [nx, ny, nz, 0]))
         get_sub = getattr(ds, 'GetDataSubVolumeAs1DArray' + get_type)
         set_sub = getattr(ds, 'SetDataSubVolumeAs1DArray' + set_type)
-        zero_slice = bytes(sx * sy) if kind == 'eTypeUInt8' else [0] * (sx * sy)
-        heartbeat(out, 'STAGE_MASK_START', name=name, slices=sz)
-        for z in range(sz):
+        zero_slice = bytes(nx * ny) if kind == 'eTypeUInt8' else ([0.0] * (nx * ny) if kind == 'eTypeFloat' else [0] * (nx * ny))
+        heartbeat(out, 'STAGE_MASK_START', name=name, slices=nz)
+        for z_rel in range(nz):
+            z_abs = oz + z_rel
             if not has_obj:
-                set_sub(zero_slice, 0, 0, z, target - 1, 0, sx, sy, 1)
-                heartbeat(out, 'STAGE_MASK_SLICE', name=name, z=z + 1, slices=sz)
+                set_sub(zero_slice, ox, oy, z_abs, target - 1, 0, nx, ny, 1)
+                heartbeat(out, 'STAGE_MASK_SLICE', name=name, z=z_rel + 1, slices=nz)
                 continue
-            raw_z = get_sub(0, 0, z, source - 1, 0, sx, sy, 1)
-            mv_z = m.GetDataSubVolumeAs1DArrayBytes(0, 0, z, 0, 0, sx, sy, 1)
-            vals_z = [v if (mv_z[i] if isinstance(mv_z[i], int) else ord(mv_z[i])) else 0 for i, v in enumerate(raw_z)]
-            if kind == 'eTypeUInt8':
-                vals_z = bytes((v if isinstance(v, int) else ord(v)) for v in vals_z)
-            set_sub(vals_z, 0, 0, z, target - 1, 0, sx, sy, 1)
-            heartbeat(out, 'STAGE_MASK_SLICE', name=name, z=z + 1, slices=sz)
+            raw_z = get_sub(ox, oy, z_abs, source - 1, 0, nx, ny, 1)
+            mv_z = m.GetDataSubVolumeAs1DArrayBytes(0, 0, z_rel, 0, 0, nx, ny, 1)
+            vals_z = _apply_mask_slice(raw_z, mv_z, kind)
+            set_sub(vals_z, ox, oy, z_abs, target - 1, 0, nx, ny, 1)
+            heartbeat(out, 'STAGE_MASK_SLICE', name=name, z=z_rel + 1, slices=nz)
     finally:
         m = None
     ds.SetChannelName(target - 1, name)
@@ -409,49 +363,11 @@ def initialize(app, rows, fd, out=None):
     return c
 
 
-def _build_calibration_scene(app):
-    """Create a tiny 32x32x8 synthetic stack with 2 separated bright blocks."""
-    factory = app.GetFactory()
-    scene = factory.CreateDataContainer()
-    scene.SetName('Calibration')
-    ds = factory.CreateDataSet()
-    sx, sy, sz = 32, 32, 8
-    ds.Create(Imaris.tType.eTypeUInt16, sx, sy, sz, 1, 1)
-    ds.SetExtendMinX(0.0)
-    ds.SetExtendMaxX(float(sx))
-    ds.SetExtendMinY(0.0)
-    ds.SetExtendMaxY(float(sy))
-    ds.SetExtendMinZ(0.0)
-    ds.SetExtendMaxZ(float(sz))
-    vol = [0] * (sx * sy * sz)
-    for z in range(2, 6):
-        for y in range(4, 10):
-            for x in range(4, 10):
-                vol[z * sx * sy + y * sx + x] = 3000
-        for y in range(20, 26):
-            for x in range(20, 26):
-                vol[z * sx * sy + y * sx + x] = 3000
-    ds.SetDataVolumeAs1DArrayShorts(vol, 0, 0)
-    app.SetDataSet(ds)
-    app.SetSurpassScene(scene)
-    s = app.GetImageProcessing().DetectSurfaces(app.GetDataSet(), [[0, 0, 0, 0, sx - 1, sy - 1, sz - 1, 0]], 0, 0.2, 0, False, 1000.0, '')
-    s.SetName('CAL_UNIFY_TEST')
-    app.GetSurpassScene().AddChild(s, -1)
-    pieces = s.GetNumberOfSurfaces()
-    if pieces < 2:
-        raise RuntimeError('[E_CAL_PIECES] 校准测试场景未生成多个 Surface 碎片（当前=%d）' % pieces)
-    app.SetSurpassSelection(s)
-    s.SetSelectedIndices(list(range(pieces)))
-    return s, pieces
-
-
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['inspect', 'xt-check', 'cal-prepare', 'cal-test-unify', 'prepare', 'unify-preflight', 'run', 'release', 'quit'])
+    parser.add_argument('mode', choices=['inspect', 'xt-check', 'run', 'release', 'quit'])
     parser.add_argument('--manifest')
     parser.add_argument('--app-id', type=int, default=0)
-    parser.add_argument('--edit', nargs=2, type=int)
-    parser.add_argument('--unify', nargs=2, type=int)
     args = parser.parse_args()
     lock = None
     if args.mode != 'inspect':
@@ -540,36 +456,6 @@ def main():
             print(json.dumps({'xt_ok': True, 'version': app.GetVersion()}, ensure_ascii=True), flush=True)
             return
 
-        if args.mode == 'cal-prepare':
-            s, pieces = _build_calibration_scene(app)
-            print(json.dumps({'surface': s.GetName(), 'pieces': pieces}, ensure_ascii=True), flush=True)
-            return
-
-        if args.mode == 'cal-test-unify':
-            session = json.loads((ROOT / 'runtime/native_session.json').read_text(encoding='utf-8'))
-            if args.edit:
-                session['edit'] = args.edit
-            if args.unify:
-                session['unify'] = args.unify
-            s = find(app, 'CAL_UNIFY_TEST')
-            if not s or s.GetNumberOfSurfaces() < 2:
-                s, pieces = _build_calibration_scene(app)
-            else:
-                pieces = s.GetNumberOfSurfaces()
-            app.SetSurpassSelection(s)
-            s.SetSelectedIndices(list(range(pieces)))
-            click(session, session['edit'])
-            time.sleep(0.35)
-            click(session, session['unify'])
-            end = time.time() + 25
-            while time.time() < end:
-                if s.GetNumberOfSurfaces() == 1:
-                    _reset_idle_scene(app)
-                    print(json.dumps({'passed': True, 'pieces_before': pieces, 'objects_after': 1}, ensure_ascii=True), flush=True)
-                    return
-                time.sleep(0.15)
-            raise RuntimeError('Unify 校准验证失败：点击后对象碎片数仍为 %d，请确认点击坐标是否准确' % s.GetNumberOfSurfaces())
-
         path = Path(args.manifest).resolve()
         manifest = json.loads(path.read_text(encoding='utf-8'))
         out = path.parent
@@ -610,50 +496,6 @@ def main():
         for r in manifest['approved']:
             groups.setdefault(r['path'], []).append(r)
 
-        if args.mode == 'prepare':
-            rows = next(iter(groups.values()))
-            fd = out / rows[0]['native_metadata']['id']
-            fd.mkdir(exist_ok=True)
-            previous = out / 'preflight.json'
-            if previous.exists():
-                old = json.loads(previous.read_text(encoding='utf-8'))
-                if old['manifest_sha256'] == signature and Path(old['checkpoint']).exists():
-                    open_data(app, old['checkpoint'], rows[0]['native_metadata'], len(rows[0]['native_metadata']['channels']) + 2 * len(rows))
-                    s = find(app, old['surface'])
-                    if s is None:
-                        raise RuntimeError('[E_XT_SURFACE_MISSING] 预检断点文件中未找到预期 Surface 对象：' + str(old['surface']))
-                    app.SetSurpassSelection(s)
-                    s.SetSelectedIndices(list(range(s.GetNumberOfSurfaces())))
-                    event(out, 'PREFLIGHT_REUSED', surface=s.GetName(), pieces=s.GetNumberOfSurfaces())
-                    return
-            initialize(app, rows, fd)
-            r = rows[0]
-            s = detect(app, prefix(r) + '_cell', roles['cell']['channel'], roles['cell']['threshold'], smooth, r['native_roi'])
-            checkpoint = fd / ('native_preflight_' + uuid.uuid4().hex[:6] + '.ims')
-            save(app, checkpoint)
-            write(out / 'preflight.json', {'manifest_sha256': signature, 'checkpoint': str(checkpoint), 'field_path': r['path'], 'surface': s.GetName(), 'pieces': s.GetNumberOfSurfaces()})
-            event(out, 'PREFLIGHT_READY', surface=s.GetName(), pieces=s.GetNumberOfSurfaces(), checkpoint=str(checkpoint))
-            return
-
-        session = json.loads((ROOT / 'runtime/native_session.json').read_text(encoding='utf-8'))
-        if args.mode == 'unify-preflight':
-            p = json.loads((out / 'preflight.json').read_text(encoding='utf-8'))
-            s = find(app, p['surface'])
-            if not s:
-                raise ValueError('[E_CAL_MISSING_SURFACE] 缺少预检校准 Surface 对象')
-            unify(app, s, out, session, True)
-            preflight_measurement = measure(s, app)
-            verified_checkpoint = out / ('pf_' + uuid.uuid4().hex[:6] + '.ims')
-            save(app, verified_checkpoint)
-            p['checkpoint'] = str(verified_checkpoint)
-            p['native_unify_api_verified'] = True
-            write(out / 'preflight.json', p)
-            session['buttons_verified'] = True
-            session['verified_at'] = datetime.datetime.utcnow().isoformat() + 'Z'
-            write(ROOT / 'runtime/native_session.json', session)
-            event(out, 'SESSION_UNIFY_VERIFIED', measurement=preflight_measurement)
-            return
-
         completed = []
         try:
             for source, rows in groups.items():
@@ -668,27 +510,7 @@ def main():
                     event(out, 'FIELD_REUSED', source=source)
                     continue
                 c = len(rows[0]['native_metadata']['channels'])
-                preflight = out / 'preflight.json'
-                p = json.loads(preflight.read_text(encoding='utf-8')) if preflight.exists() else None
-                if p and p['field_path'] == source and p['manifest_sha256'] == signature:
-                    expected_c = c + 2 * len(rows)
-                    already_open = False
-                    try:
-                        cur_ds = app.GetDataSet()
-                        cur_file = app.GetCurrentFileName() if hasattr(app, 'GetCurrentFileName') else ''
-                        already_open = (
-                            cur_ds is not None
-                            and bool(cur_file)
-                            and os.path.samefile(cur_file, p['checkpoint'])
-                            and dimensions(cur_ds) == rows[0]['native_metadata']['size_xyz']
-                            and cur_ds.GetSizeC() == expected_c
-                        )
-                    except Exception:
-                        already_open = False
-                    if not already_open:
-                        open_data(app, p['checkpoint'], rows[0]['native_metadata'], expected_c)
-                else:
-                    initialize(app, rows, fd, out=out)
+                initialize(app, rows, fd, out=out)
                 results = []
                 for k, r in enumerate(rows):
                     stem = prefix(r)
@@ -707,16 +529,22 @@ def main():
                         name = stem + '_' + stage
                         heartbeat(out, 'STAGE_DETECT', roi=r['candidate_id'], stage=stage)
                         s = detect(app, name, ch, threshold, smooth, roi)
-                        pieces = unify(app, s, out, session)
+                        pieces = int(s.GetNumberOfSurfaces())
                         heartbeat(out, 'STAGE_MEASURE', roi=r['candidate_id'], stage=stage)
                         value = measure(s, app)
-                        value.update(source_channel=ch, threshold=threshold, smooth_um=smooth, pieces_before_unify=pieces)
+                        value.update(
+                            source_channel=ch,
+                            threshold=threshold,
+                            smooth_um=smooth,
+                            pieces_before_unify=pieces,
+                            aggregation='fragment_sum',
+                        )
                         stages[stage] = value
                         names[stage] = name
                         if stage == 'cell':
-                            mask(app, s, roles['compartment']['channel'], c + 2 * k + 1, stem + '_CD68_in_cell', out=out)
+                            mask(app, s, roles['compartment']['channel'], c + 2 * k + 1, stem + '_CD68_in_cell', out=out, roi=roi)
                         if stage == 'compartment':
-                            mask(app, s, roles['target']['channel'], c + 2 * k + 2, stem + '_target_in_compartment', out=out)
+                            mask(app, s, roles['target']['channel'], c + 2 * k + 2, stem + '_target_in_compartment', out=out, roi=roi)
                         event(out, 'STAGE_MEASURED', source=source, roi=r['candidate_id'], stage=stage, **value)
                     num = stages['engulfed']['volume_um3']
                     den = stages['total']['volume_um3']

@@ -712,7 +712,6 @@ def command(mode, manifest, logname):
 
 
 def ensure_native_session(manifest):
-    from engine.session_profile import profile_status, verify_current
     try:
         u = ctypes.windll.user32
         k = ctypes.windll.kernel32
@@ -728,8 +727,6 @@ def ensure_native_session(manifest):
         raise
     except Exception:
         pass
-    if not profile_status().get('calibrated'):
-        raise ValueError('[E_NOT_CALIBRATED] 当前电脑尚未完成 Imaris Edit / Unify 按钮位置校准，请先点击“环境自检与校准 Imaris”')
     windows = native_windows()
     p = ROOT / 'runtime/native_session.json'
     if len(windows) > 1:
@@ -788,33 +785,15 @@ def ensure_native_session(manifest):
         raise RuntimeError('[E_XT_NOT_READY] ImarisXT 连接尚未就绪，未提交建面')
     if launched_fresh:
         time.sleep(1.5)
-    need_preflight = launched_fresh or (old.get('pid') != windows[0]['pid']) or (not old.get('buttons_verified'))
-    if not need_preflight:
-        from engine.native_session import binding, restore_client_size
-        try:
-            cur = binding(windows[0]['pid'])
-            if (
-                isinstance(old.get('edit'), list)
-                and len(old['edit']) == 2
-                and isinstance(old.get('unify'), list)
-                and len(old['unify']) == 2
-                and cur.get('dpi') == old.get('dpi')
-            ):
-                if cur.get('client_size') != old.get('client_size') and old.get('client_size'):
-                    if restore_client_size(cur['hwnd'], old['client_size'][0], old['client_size'][1]):
-                        cur = binding(windows[0]['pid'])
-                if cur.get('client_size') == old.get('client_size'):
-                    refreshed = dict(old)
-                    refreshed['hwnd'] = cur['hwnd']
-                    refreshed['client_size'] = cur['client_size']
-                    refreshed['buttons_verified'] = True
-                    core.atomic_json(p, refreshed)
-                    return
-        except Exception:
-            pass
-    command('prepare', manifest, 'native_prepare.log')
-    verify_current(windows[0]['pid'])
-    command('unify-preflight', manifest, 'native_prepare.log')
+    session_data = dict(old) if isinstance(old, dict) else {}
+    session_data.update(
+        pid=windows[0]['pid'],
+        hwnd=windows[0]['hwnd'],
+        client_size=windows[0]['client_size'],
+        aggregation_mode='fragment_sum',
+        verified_at=core.now(),
+    )
+    core.atomic_json(p, session_data)
 
 
 def _pid_alive(pid):
@@ -914,7 +893,6 @@ def recycle_native_session(reason='', force_kill=False):
                 pass
     if isinstance(old, dict):
         updated = dict(old)
-        updated['buttons_verified'] = False
         updated.pop('pid', None)
         updated.pop('hwnd', None)
         core.atomic_json(session_path, updated)
@@ -1127,12 +1105,9 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
                         return resp
                     if not exc.repairable or not exc.damaged_fields:
                         raise ValueError('该批次缺少可按视野修复的检查点信息：%s' % exc) from exc
-                    from engine.session_profile import profile_status
                     cfg = local_env.load_config(persist=True)
                     if not local_env.is_valid_imaris_install(cfg.get('imaris_install')):
-                        raise ValueError('未检测到有效的 Imaris 10.1 安装目录，请先在“环境自检与校准”中选择 Imaris 安装目录')
-                    if not profile_status().get('calibrated'):
-                        raise ValueError('当前电脑尚未校准 Imaris 的 Edit / Unify 按钮位置，请先在统计页面点击“校准 Imaris 按钮”完成一次向导')
+                        raise ValueError('未检测到有效的 Imaris 10.1 安装目录，请先在统计页面设置 Imaris 安装目录')
                     routed_manifest = prepare_field_repair(latest['run_dir'], exc.damaged_fields)
                     latest['manifest'] = routed_manifest
                     latest['status'] = 'queued'
@@ -1172,12 +1147,9 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
         if repair and latest and latest.get('status') != 'complete':
             rep_info = repair_status(latest['run_dir'])
             if rep_info.get('repairable') and rep_info.get('damaged_fields'):
-                from engine.session_profile import profile_status
                 cfg_chk = local_env.load_config(persist=True)
                 if not local_env.is_valid_imaris_install(cfg_chk.get('imaris_install')):
-                    raise ValueError('未检测到有效的 Imaris 10.1 安装目录，请先在“环境自检与校准”中选择 Imaris 安装目录')
-                if not profile_status().get('calibrated'):
-                    raise ValueError('当前电脑尚未校准 Imaris 的 Edit / Unify 按钮位置，请先在统计页面点击“校准 Imaris 按钮”完成一次向导')
+                    raise ValueError('未检测到有效的 Imaris 10.1 安装目录，请先在统计页面设置 Imaris 安装目录')
                 routed_manifest = prepare_field_repair(latest['run_dir'], rep_info['damaged_fields'])
                 latest['manifest'] = routed_manifest
                 latest['status'] = 'queued'
@@ -1191,12 +1163,9 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
                 done_paths = find_completed_paths(current, verify_hashes=True)
                 if selected_paths.issubset(done_paths):
                     raise ValueError('当前所选的 %d 个视野均已重构并完成数据输出，无需重复统计（如需合并全量重导 Excel，请取消勾选“跳过已重构并出数的视野”）' % len(selected_paths))
-        from engine.session_profile import profile_status
         cfg = local_env.load_config(persist=True)
         if not local_env.is_valid_imaris_install(cfg.get('imaris_install')):
-            raise ValueError('未检测到有效的 Imaris 10.1 安装目录，请先在“环境自检与校准”中选择 Imaris 安装目录')
-        if not profile_status().get('calibrated'):
-            raise ValueError('当前电脑尚未校准 Imaris 的 Edit / Unify 按钮位置，请先在统计页面点击“校准 Imaris 按钮”完成一次向导')
+            raise ValueError('未检测到有效的 Imaris 10.1 安装目录，请先在统计页面设置 Imaris 安装目录')
         if output_dir and not routed_manifest:
             routed_manifest = prepare_batch(output_dir=output_dir, project_snapshot=current)
         with LOCK:

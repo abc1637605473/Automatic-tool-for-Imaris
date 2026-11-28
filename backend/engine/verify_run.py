@@ -270,8 +270,8 @@ def verify(path, allow_incomplete=False, update_latest=True):
                     raise ValueError('[E_VERIFY_SMOOTH] 保存的平滑参数与方案不一致：' + name)
                 if spec['smooth_um'] > 0 and not s['smooth_enabled']:
                     raise ValueError('[E_VERIFY_SMOOTH_OFF] 保存的 Surface 未开启平滑：' + name)
-                if s.get('objects') not in (0, 1) or s['objects'] != intended['objects']:
-                    raise ValueError('[E_VERIFY_UNIFY_COUNT] 原生 Unify 合并后对象数不一致：' + name)
+                if not isinstance(s.get('objects'), int) or s['objects'] < 0 or s['objects'] != intended['objects']:
+                    raise ValueError('[E_VERIFY_OBJECT_COUNT] 保存的 Surface 对象数与核验记录不一致：' + name)
                 if not math.isclose(s.get('saved_volume_sum', 0), intended['volume_um3'], rel_tol=1e-6, abs_tol=1e-6):
                     raise ValueError('[E_VERIFY_VOLUME] HDF5 回读体积与 Imaris API 读数不一致：' + name)
             eng_v = float(r['stages']['engulfed']['volume_um3'])

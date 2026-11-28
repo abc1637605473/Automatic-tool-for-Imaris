@@ -10,7 +10,6 @@ import {
   FolderPlus,
   Play,
   FileSpreadsheet,
-  Crosshair,
   ShieldCheck,
   Trash2,
 } from 'lucide-react'
@@ -26,7 +25,6 @@ interface CommandPaletteProps {
   onSelectField: (fieldId: string) => void
   onOpenDrawer: (drawer: DrawerType) => void
   onOpenDirectories: () => void
-  onOpenCalibration: () => void
   onStartBatch: () => void
 }
 
@@ -49,7 +47,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onSelectField,
   onOpenDrawer,
   onOpenDirectories,
-  onOpenCalibration,
   onStartBatch,
 }) => {
   const [query, setQuery] = useState('')
@@ -124,13 +121,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         },
       },
       {
-        id: 'act-cal',
-        group: '快捷操作',
-        label: '启动 Imaris Edit / Unify 按钮校准向导',
-        icon: <Crosshair className="w-4 h-4" />,
-        action: onOpenCalibration,
-      },
-      {
         id: 'act-res',
         group: '快捷操作',
         label: '配置磁盘与内存安全限额',
@@ -166,7 +156,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }))
 
     return [...base, ...fieldCmds]
-  }, [fields, theme, onOpenCalibration, onOpenDirectories, onOpenDrawer, onSelectField, onSelectTab, onStartBatch, onToggleTheme])
+  }, [fields, theme, onOpenDirectories, onOpenDrawer, onSelectField, onSelectTab, onStartBatch, onToggleTheme])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()

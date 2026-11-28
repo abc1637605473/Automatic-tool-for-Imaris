@@ -291,7 +291,6 @@ class V041ReviewFixesTests(unittest.TestCase):
 
         with patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
              patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
-             patch('engine.session_profile.profile_status', return_value={'calibrated': True}), \
              patch('engine.native_paths.ensure_alias', return_value={}), \
              patch.object(batch_runner, 'prepare_batch', side_effect=delayed_prepare), \
              patch.object(batch_runner, 'run', side_effect=finish_immediately):
@@ -536,7 +535,6 @@ class V041ReviewFixesTests(unittest.TestCase):
 
         with patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
              patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
-             patch('engine.session_profile.profile_status', return_value={'calibrated': True}), \
              patch('engine.native_paths.ensure_alias', return_value={}), \
              patch.object(analysis_manager, 'ensure_native_session', return_value=None), \
              patch.object(batch_runner, 'convert', side_effect=fake_convert), \
@@ -622,7 +620,6 @@ class V041ReviewFixesTests(unittest.TestCase):
 
         with patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
              patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
-             patch('engine.session_profile.profile_status', return_value={'calibrated': True}), \
              patch('engine.native_paths.ensure_alias', return_value={}), \
              patch.object(analysis_manager, 'ensure_native_session', return_value=None), \
              patch.object(batch_runner, 'convert', side_effect=fake_convert), \
@@ -651,47 +648,6 @@ class V041ReviewFixesTests(unittest.TestCase):
             core.commit(mod)
         with self.assertRaisesRegex(ValueError, '已有不同选区的批次记录'):
             analysis_manager.start(output_dir=str(custom_out))
-
-    # ---------------- E-1: xt_worker applies refreshed coordinates from --check-only ----------------
-    def test_e1_xt_worker_applies_refreshed_coordinates(self):
-        fake_imaris_lib = types.SimpleNamespace()
-        fake_imaris = types.SimpleNamespace()
-        cfg = {'temp': str(self.tmp / 'runtime' / 'temp'), 'imaris_install': str(self.tmp), 'python_modern': sys.executable}
-        with patch.dict(os.environ), \
-             patch.dict(sys.modules, {'ImarisLib': fake_imaris_lib, 'Imaris': fake_imaris}), \
-             patch('engine.local_env.ROOT', self.tmp), \
-             patch('engine.native_paths.ROOT', self.tmp), \
-             patch('engine.native_paths.RECORD', self.tmp / 'runtime' / 'native_alias.json'), \
-             patch('engine.native_paths.native', side_effect=str), \
-             patch('engine.local_env.load_config', return_value=cfg), \
-             patch('engine.local_env.is_valid_imaris_install', return_value=True):
-            import importlib
-            sys.modules.pop('engine.xt_worker', None)
-            xt_worker = importlib.import_module('engine.xt_worker')
-            session = {'pid': 123, 'hwnd': 10, 'edit': [100, 200], 'unify': [150, 250], 'client_size': [1920, 1080], 'buttons_verified': True}
-            with patch.object(xt_worker, 'ROOT', self.tmp):
-                prof = xt_worker.ROOT / 'runtime/native_profile/profile.json'
-                prof.parent.mkdir(parents=True, exist_ok=True)
-                prof.write_text('{}', encoding='utf-8')
-                clicks = []
-                app_mock = types.SimpleNamespace(SetSurpassSelection=lambda _s: None, GetCurrentFileName=lambda: 'f.ims')
-                surf_counts = iter([2, 1])
-                surf_mock = types.SimpleNamespace(
-                    GetNumberOfSurfaces=lambda: next(surf_counts),
-                    SetSelectedIndices=lambda _idx: None,
-                    GetSelectedIndices=lambda: [0, 1],
-                    GetName=lambda: 'S',
-                )
-                guard_proc = subprocess.CompletedProcess(
-                    ['py'], 0,
-                    stdout=json.dumps({'edit': [112, 205], 'unify': [164, 255], 'client_size': [1920, 1080]}).encode('utf-8'),
-                    stderr=b'warning ignored',
-                )
-                with patch.object(xt_worker.subprocess, 'run', return_value=guard_proc), \
-                     patch.object(xt_worker, 'click', side_effect=lambda _sess, pt: clicks.append(list(pt))), \
-                     patch.object(xt_worker, 'event', return_value=None):
-                    xt_worker.unify(app_mock, surf_mock, self.tmp, session)
-                self.assertEqual(clicks, [[112, 205], [164, 255]])
 
     # ---------------- E-2: Package import of engine.native_paths outside engine/ ----------------
     def test_e2_native_paths_package_import_works_without_engine_on_sys_path(self):

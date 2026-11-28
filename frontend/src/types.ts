@@ -240,18 +240,7 @@ export interface BackendEnvironmentStatus {
     checked_at?: string
     error?: string
   }
-  calibration: {
-    calibrated?: boolean
-    layout_matches?: boolean | null
-    client_size?: [number, number]
-    dpi?: number
-    edit?: [number, number]
-    unify?: [number, number]
-    imaris_version?: string
-    imaris_install?: string
-    calibrated_at?: string
-    verified_at?: string
-  }
+  aggregation_mode?: string
   system: {
     total_ram_gb: number
     available_ram_gb: number
@@ -377,23 +366,6 @@ export interface BackendDeletePreviewPlan {
   roi_count: number
   kept_count: number
   names: string[]
-}
-
-export interface BackendCalStartResult {
-  pid: number
-  client_size: [number, number]
-  dpi: number
-  version: string
-  image_url: string
-  panel_url: string
-}
-
-export interface BackendCalEditResult {
-  edit: [number, number]
-  client_size: [number, number]
-  dpi: number
-  image_url: string
-  panel_url: string
 }
 
 export interface ResetOptions {
