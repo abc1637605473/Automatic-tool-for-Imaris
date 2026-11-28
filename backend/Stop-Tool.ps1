@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Tool-Loopback.ps1')
 try { Get-ChildItem -LiteralPath $PSScriptRoot -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.ps1', '.cmd') } | Unblock-File -ErrorAction SilentlyContinue } catch { }
 $pyModern = Join-Path $PSScriptRoot 'runtime\python313\python.exe'
 if (-not (Test-Path -LiteralPath $pyModern)) {
@@ -22,12 +23,13 @@ function Test-SameDirectoryPath {
 }
 $roiState = Join-Path $PSScriptRoot 'runtime\server.json'
 if (-not (Test-Path -LiteralPath $roiState)) { Write-Output '未找到正在运行的本地服务记录（runtime\server.json）。'; return }
-$roiInfo = Get-Content -LiteralPath $roiState -Raw -Encoding UTF8 | ConvertFrom-Json
+try { $roiInfo = Get-Content -LiteralPath $roiState -Raw -Encoding UTF8 | ConvertFrom-Json }
+catch { Write-Warning '本地服务记录无法读取，已保留目录联接。'; return }
 if (-not (Test-SameDirectoryPath -Left $roiInfo.root -Right $PSScriptRoot)) {
     throw '服务记录不属于当前工具目录，已拒绝停止。'
 }
 $roiProbe = $null
-try { $roiProbe = Invoke-RestMethod -Uri ($roiInfo.url + 'api/state') -TimeoutSec 2 }
+try { $roiProbe = Invoke-ToolLoopback -Port $roiInfo.port -TimeoutSec 2 }
 catch {
     # A stopped service leaves its record behind. Allow cleanup after its process exits.
     $roiPid = 0
@@ -41,7 +43,12 @@ if ($roiProbe) {
     if (-not (Test-SameDirectoryPath -Left $roiProbe.root -Right $PSScriptRoot)) {
         throw '检测到端口上的服务不属于当前工具目录，已拒绝停止。'
     }
-    $null = Invoke-RestMethod -Uri ($roiInfo.url + 'api/shutdown') -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 3
+    $null = Invoke-ToolLoopback -Port $roiInfo.port -Route shutdown -TimeoutSec 3
+    $service = Get-Process -Id ([int]$roiInfo.pid) -ErrorAction SilentlyContinue
+    if ($service -and -not $service.WaitForExit(4000)) {
+        Write-Warning '本地服务仍在退出，已保留目录联接。'
+        return
+    }
 }
 if (-not (Get-Process -Name Imaris -ErrorAction SilentlyContinue)) {
     if ($pyModern -and (Test-Path -LiteralPath $pyModern)) {

@@ -1168,7 +1168,26 @@ def _write_summary_csvs(folder, ordered_results, force_create=False, report_rows
     return changed
 
 
-def ensure_complete(latest, repair_delivery=False, delivery_meta=None):
+DELIVERY_PENDING = 'delivery_publish_pending.json'
+
+
+def pending_delivery(folder):
+    folder = path_for_io(Path(folder))
+    if any((folder / name).is_file() for name in (DELIVERY_PENDING, 'excel_publish_pending.json')):
+        return True
+    # Older builds could finish publishing Excel and then lose the IMS repair entry.
+    try:
+        state = _object(folder / 'batch_state.json')
+        summary = _object(folder / 'final_verified.json')
+        return (state.get('status') in ('exporting', 'failed', 'running', 'stopped')
+                and bool(state.get('fields')) and all(item.get('status') == 'complete' for item in state['fields'])
+                and summary.get('complete') is True and bool(summary.get('workbook') or (folder / 'excel_export_path.json').is_file())
+                and not summary.get('readable_ims'))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def ensure_complete(latest, repair_delivery=False, delivery_meta=None, recover_excel_pending=False):
     """Verify completed artifacts and repair missing data from verified records."""
     folder = Path(latest['run_dir']).resolve()
     manifest_path = Path(latest['manifest']).resolve()
@@ -1192,7 +1211,11 @@ def ensure_complete(latest, repair_delivery=False, delivery_meta=None):
         raise ValueError('[E_RECOVERY_IMS_MISMATCH] 批次核验摘要中的 IMS 列表不一致')
 
     if state is not None:
-        if state['status'] != 'complete':
+        if state['status'] != 'complete' and not (
+            recover_excel_pending and state['status'] in ('exporting', 'failed', 'running', 'stopped')
+            and pending_delivery(folder)
+            and all(item['status'] == 'complete' for item in state['fields'])
+        ):
             raise ValueError('[E_RECOVERY_BATCH_INCOMPLETE] 批次检查点未完成')
         results = {}
         damaged = []
@@ -1252,7 +1275,42 @@ def ensure_complete(latest, repair_delivery=False, delivery_meta=None):
         verification['statistical_unit'] = statistical_unit
         core.atomic_json(folder / 'final_verified.json', verification)
     csv_repaired = _write_summary_csvs(folder, csv_order, force_create=(not valid or unit_repaired), report_rows=report_rows)
+    journal = path_for_io(folder / DELIVERY_PENDING)
+    if recover_excel_pending:
+        if not journal.is_file():
+            core.atomic_json(journal, {'manifest_sha256': verification['manifest_sha256']})
+    needs_workbook = recover_excel_pending and not verification.get('workbook')
+    if needs_workbook:
+        from excel_delivery import export_workbook
+        verification['workbook'] = str(export_workbook(folder))
+        core.atomic_json(folder / 'final_verified.json', verification)
     recovered_delivery, linked = _delivery(
         folder, verification, state, results=results, repair_delivery=repair_delivery, delivery_meta=delivery_meta
     )
-    return (not valid) or unit_repaired or csv_repaired, recovered_delivery, linked
+    if recover_excel_pending and state is not None and not verification.get('readable_ims'):
+        from batch_runner import export_readable_ims
+        verification['readable_ims'] = export_readable_ims(
+            folder, state,
+            replace_field_ids=set(state.get('replace_delivery_fields') or state.get('repaired_fields') or ()) or None,
+            quarantine_conflicts=repair_delivery,
+            move_master=bool((state.get('policy') or {}).get('cleanup_intermediates', True)),
+        )
+        verification = _object(folder / 'final_verified.json') | {'readable_ims': verification['readable_ims']}
+        core.atomic_json(folder / 'final_verified.json', verification)
+        recovered_delivery = True
+    if recover_excel_pending and state is not None and state['status'] != 'complete':
+        state.update(status='complete', keep_awake_active=False, updated_at=core.now())
+        for key in ('error', 'pending_repair_fields', 'replace_delivery_fields', 'repaired_fields'):
+            state.pop(key, None)
+        core.atomic_json(state_path, state)
+    if recover_excel_pending:
+        latest_path = core.DATA / 'latest_analysis.json'
+        if latest_path.is_file():
+            latest_record = _object(latest_path)
+            if Path(latest_record.get('run_dir') or '').resolve() == folder:
+                latest_record.update(status='complete', verification=verification)
+                latest_record.pop('error', None)
+                core.atomic_json(latest_path, latest_record)
+        path_for_io(folder / 'repair_state.json').unlink(missing_ok=True)
+        journal.unlink(missing_ok=True)
+    return (not valid) or unit_repaired or csv_repaired, recovered_delivery or needs_workbook, linked

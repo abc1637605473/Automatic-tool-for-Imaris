@@ -707,3 +707,36 @@ describe('stateSync (R-5 in-flight refresh race protection)', () => {
     assert.equal(keepSrv.fields[0].rois.find((r) => r.id === 'ROI001')?.note, 'tabB note')
   })
 })
+
+describe('concurrent field edits', () => {
+  const merge = (base: BackendProject, local: BackendProject, server: BackendProject) =>
+    reconcileServerState({ base, local, server, dirty: true, saveInFlight: false, startVersion: 1, currentVersion: 1, force: false })
+
+  it('treats an empty field and a concurrent ROI addition as one conflict', () => {
+    const base = makeProject({ fields: [makeField('f1', { status: 'unreviewed', rois: [] })] })
+    const local = makeProject({ fields: [makeField('f1', { status: 'empty', rois: [], review_note: 'local note' })] })
+    const pending = { ...makeField('f1').rois[0], decision: 'pending' as const }
+    const server = makeProject({ revision: 6, fields: [makeField('f1', { status: 'unreviewed', rois: [pending] })] })
+    const result = merge(base, local, server)
+    assert.deepEqual(result.conflicts.map((conflict) => conflict.path), ['fields.f1.__status_rois__'])
+    assert.equal(result.next.revision, local.revision)
+    const keepLocal = resolveMergedProjectConflicts(result.next, server, 'keep_local', result.conflicts)
+    assert.equal(keepLocal.fields[0].status, 'empty')
+    assert.deepEqual(keepLocal.fields[0].rois, [])
+    const keepServer = resolveMergedProjectConflicts(result.next, server, 'keep_server', result.conflicts)
+    assert.equal(keepServer.fields[0].status, 'unreviewed')
+    assert.deepEqual(keepServer.fields[0].rois, [pending])
+    assert.equal(keepServer.fields[0].review_note, 'local note')
+  })
+
+  it('refuses to report keep-local success after a field was deleted on the server', () => {
+    const base = makeProject()
+    const local = makeProject({ fields: [makeField('f1', { review_note: 'unsaved local draft' })] })
+    const server = makeProject({ revision: 6, fields: [] })
+    const result = merge(base, local, server)
+    assert.deepEqual(result.conflicts.map((conflict) => conflict.path), ['fields.f1.__deleted__'])
+    assert.deepEqual(result.conflicts[0].localValue, local.fields[0])
+    assert.throws(() => resolveMergedProjectConflicts(result.next, server, 'keep_local', result.conflicts), /导出本地草稿/)
+    assert.deepEqual(resolveMergedProjectConflicts(result.next, server, 'keep_server', result.conflicts).fields, [])
+  })
+})

@@ -48,68 +48,31 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
         (self.tmp / 'runtime' / 'temp').mkdir(parents=True, exist_ok=True)
         (self.tmp / 'data').mkdir(parents=True, exist_ok=True)
 
-    def test_xt_worker_quit_mode_detaches_and_swallows_quit_disconnect(self):
-        xt_worker, _lib, fake_imaris = _load_fake_xt_worker(self.tmp)
-        ops = []
-        active_file = {'path': str(self.tmp / 'result_active.ims')}
-        big_ds = types.SimpleNamespace(GetSizeX=lambda: 512, GetSizeY=lambda: 512, GetSizeZ=lambda: 9)
-
-        def fake_save(dest, _fmt):
-            Path(dest).write_bytes(b'i' * 2048)
-            active_file['path'] = dest
-            ops.append(('FileSave', Path(dest).name))
-
-        def fake_quit():
-            ops.append(('Quit', True))
-            raise RuntimeError('ConnectionLostException')
-
-        class _FakeContainer:
-            def SetName(self, _n):
-                pass
-
-        class _FakeDs:
-            def Create(self, *_a):
-                pass
-            def SetExtendMinX(self, _v):
-                pass
-            def SetExtendMaxX(self, _v):
-                pass
-            def SetExtendMinY(self, _v):
-                pass
-            def SetExtendMaxY(self, _v):
-                pass
-            def SetExtendMinZ(self, _v):
-                pass
-            def SetExtendMaxZ(self, _v):
-                pass
-            def SetDataVolumeAs1DArrayShorts(self, *_a):
-                pass
-
+    def test_xt_worker_quit_requires_the_recorded_idle_file(self):
+        xt_worker, _lib, _fake_imaris = _load_fake_xt_worker(self.tmp)
+        operations = []
+        idle = self.tmp / 'runtime' / 'temp' / 'batch_idle_verified.ims'
+        idle.write_bytes(b'idle')
+        active = self.tmp / 'other.ims'
+        active.write_bytes(b'other')
+        current = [active]
+        ds = types.SimpleNamespace(GetSizeX=lambda: 2, GetSizeY=lambda: 2, GetSizeZ=lambda: 2)
         app = types.SimpleNamespace(
-            GetDataSet=lambda: big_ds,
-            GetCurrentFileName=lambda: active_file['path'],
-            GetFactory=lambda: types.SimpleNamespace(CreateDataSet=_FakeDs, CreateDataContainer=_FakeContainer),
-            SetDataSet=lambda _ds: ops.append(('SetDataSet', True)),
-            SetSurpassScene=lambda _sc: ops.append(('SetSurpassScene', True)),
-            FileSave=fake_save,
-            Quit=fake_quit,
+            GetCurrentFileName=lambda: str(current[0]),
+            GetDataSet=lambda: ds,
+            Quit=lambda: operations.append('quit'),
         )
-        fake_lib = types.SimpleNamespace(
-            ImarisLib=lambda: types.SimpleNamespace(
-                GetApplication=lambda _id: app,
-                Disconnect=lambda: ops.append(('Disconnect', True)),
-            )
-        )
-        with patch.object(xt_worker, 'ROOT', self.tmp), \
-             patch.object(xt_worker, 'native', side_effect=str), \
-             patch.object(xt_worker, 'Imaris', fake_imaris), \
-             patch.object(xt_worker, 'ImarisLib', fake_lib), \
-             patch.object(sys, 'argv', ['xt_worker.py', 'quit']):
+        lib = types.SimpleNamespace(ImarisLib=lambda: types.SimpleNamespace(
+            GetApplication=lambda _id: app, Disconnect=lambda: None,
+        ))
+        with patch.object(xt_worker, 'ROOT', self.tmp), patch.object(xt_worker, 'ImarisLib', lib), \
+             patch.object(sys, 'argv', ['xt_worker.py', 'quit', '--idle-file', str(idle)]):
+            with self.assertRaisesRegex(ValueError, 'E_XT_QUIT_UNSAFE'):
+                xt_worker.main()
+            self.assertEqual(operations, [])
+            current[0] = idle
             xt_worker.main()
-
-        self.assertTrue(active_file['path'] != str(self.tmp / 'result_active.ims'))
-        self.assertIn(('Quit', True), ops)
-        self.assertIn(('Disconnect', True), ops)
+        self.assertEqual(operations, ['quit'])
 
     def test_xt_worker_initialize_flushes_imported_ims_before_clone_and_writes_heartbeat(self):
         xt_worker, _lib, _fake_imaris = _load_fake_xt_worker(self.tmp)
@@ -245,7 +208,7 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
              patch.object(batch_runner, '_bind_job_object', return_value=None), \
              patch.object(batch_runner, 'STALL_TIMEOUT_SEC', 0.25), \
              patch.object(batch_runner, 'STALL_CPU_IDLE_SEC', 0.0), \
-             patch.object(batch_runner, 'STALL_HARD_TIMEOUT_SEC', 0.5):
+             patch.object(batch_runner, 'STALL_WITHOUT_CPU_TIMEOUT_SEC', 0.5):
             # Spawn a python child that sleeps silently (simulating deadlocked xt_worker)
             with patch.object(batch_runner.subprocess, 'Popen', side_effect=lambda *_a, **_kw: real_popen([sys.executable, '-c', 'import time; time.sleep(10)'])):
                 with self.assertRaisesRegex(RuntimeError, r'E_IMARIS_STALLED'):
@@ -255,7 +218,7 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
         self.assertFalse((job / 'STOP_REQUESTED').exists())
         self.assertNotIn('resource_stop_reason', state)
 
-    def test_batch_runner_auto_recycles_on_ram_and_force_kills_on_stall_retry(self):
+    def test_batch_runner_recycles_after_verified_release_and_retries_without_force(self):
         import batch_runner
         import core
         import resources
@@ -296,8 +259,10 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
         avail_ram = {'val': 6.0}
         worker_calls = []
 
-        def fake_recycle(reason='', force_kill=False):
-            recycles.append((reason, force_kill))
+        idle_file = str(self.tmp / 'runtime' / 'temp' / 'batch_idle_verified.ims')
+
+        def fake_recycle(reason='', force_kill=False, idle_file=None):
+            recycles.append((reason, force_kill, idle_file))
             imaris_ram['val'] = 0.4
             avail_ram['val'] = 8.0
             return {'recycled': True}
@@ -317,7 +282,9 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
                 (job / 'preflight.json').write_text('{}', encoding='utf-8')
                 raise RuntimeError('[E_IMARIS_STALLED] simulated deadlock')
             if mode == 'run' and fid == f1_id:
-                imaris_ram['val'] = 6.5  # triggers graceful post-field recycle after f1 completes
+                imaris_ram['val'] = 6.5
+            if mode == 'release':
+                core.atomic_json(job / 'released.json', {'dataset_released': True, 'detached_to': idle_file})
 
         def fake_convert(field, **_kw):
             return {'z_order': 'same_verified', 'converted': field['path'], 'native_metadata': {'id': 'field', 'channels': ['C0']}, 'converted_sha256': core.sha256(field['path'])}
@@ -340,8 +307,7 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
             res = batch_runner.run(m_path, lambda _c: None, {}, export_excel=False, max_field_retries=1, retry_delay_sec=0.0, recycle_session=fake_recycle)
 
         self.assertTrue(res['complete'])
-        # 1) pre-field graceful recycle before f1 (ram=4.0), 2) post-field graceful recycle after f1 (ram=4.2), 3) force-kill on f2 stall retry
-        self.assertEqual([fk for _r, fk in recycles], [False, False, True])
+        self.assertEqual([(force, receipt) for _, force, receipt in recycles], [(False, idle_file), (False, None)])
         self.assertEqual(worker_calls.count((f2_id, 'run')), 2)
         self.assertFalse((run_dir / 'field_jobs' / f2_id / 'preflight.json').exists())
 
@@ -349,7 +315,7 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
         import analysis_manager
 
         (self.tmp / 'runtime' / 'native_session.json').write_text(
-            json.dumps({'pid': 777, 'hwnd': 100}), encoding='utf-8'
+            json.dumps({'pid': 777, 'hwnd': 100, 'creation_filetime': 456}), encoding='utf-8'
         )
         cfg = {'imaris_install': str(self.tmp), 'python37': sys.executable}
         cmds = []
@@ -357,6 +323,7 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
         with patch.object(analysis_manager, 'ROOT', self.tmp), \
              patch.object(analysis_manager.ctypes.windll.user32, 'GetUserObjectInformationW', return_value=0), \
              patch.object(analysis_manager, 'native_windows', return_value=[{'pid': 777, 'hwnd': 200, 'client_size': [1200, 800]}]), \
+             patch.object(analysis_manager, '_process_creation_filetime', return_value=456), \
              patch.object(analysis_manager, 'ensure_alias', return_value={}), \
              patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
              patch.object(analysis_manager.local_env, 'check_xt_python', return_value=None), \
@@ -370,6 +337,41 @@ class ImarisRamAndWatchdogTests(unittest.TestCase):
         self.assertEqual(saved['pid'], 777)
         self.assertEqual(saved['hwnd'], 200)
         self.assertEqual(saved['aggregation_mode'], 'fragment_sum')
+
+    def test_late_xt_connection_reuses_recorded_starting_process(self):
+        import analysis_manager
+
+        window = [{'pid': 777, 'hwnd': 200, 'client_size': [1200, 800]}]
+        startup_calls = []
+        xt_ready = False
+
+        def shell(argv, **kw):
+            if '-ManagedJson' in argv:
+                startup_calls.append(argv)
+                kw['stdout'].write(b'{"ProcessId": 777, "StartFileTime": 456}\n')
+                return subprocess.CompletedProcess(argv, 0)
+            stdout = b'[{"app_id": 0}]' if xt_ready else b'[]'
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout)
+
+        cfg = {'imaris_install': str(self.tmp), 'python37': sys.executable}
+        with patch.object(analysis_manager, 'ROOT', self.tmp), \
+             patch.object(analysis_manager.ctypes.windll.user32, 'GetUserObjectInformationW', return_value=0), \
+             patch.object(analysis_manager, 'native_windows', side_effect=[[], window, [], window]), \
+             patch.object(analysis_manager, '_process_creation_filetime', return_value=456), \
+             patch.object(analysis_manager, 'ensure_alias'), \
+             patch.object(analysis_manager.local_env, 'load_config', return_value=cfg), \
+             patch.object(analysis_manager.local_env, 'check_xt_python'), \
+             patch.object(analysis_manager.local_env, 'is_valid_imaris_install', return_value=True), \
+             patch.object(analysis_manager.time, 'sleep'), \
+             patch.object(analysis_manager.subprocess, 'run', side_effect=shell):
+            record = self.tmp / 'runtime' / 'native_session.json'
+            with self.assertRaisesRegex(RuntimeError, 'E_XT_NOT_READY'):
+                analysis_manager.ensure_native_session(None)
+            self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['status'], 'starting')
+            xt_ready = True
+            analysis_manager.ensure_native_session(None)
+            self.assertEqual(len(startup_calls), 1)
+            self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['status'], 'ready')
 
     def test_p1_1_incomplete_repair_verifies_sources_before_mutating_state_and_p1_2_preserves_output_dir(self):
         import analysis_manager

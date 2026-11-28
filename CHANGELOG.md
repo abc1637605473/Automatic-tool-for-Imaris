@@ -2,10 +2,22 @@
 
 All notable changes to **MOAB2 ROI Studio** will be documented in this file.
 
+## [0.5.1] - 2026-11-28
+
+This release uses ImarisXT directly. The Imaris Edit → Unify button locator, screen calibration, and simulated clicks are removed. Surface fragment volumes are summed through the ImarisXT API (`fragment_sum`). Masks are applied within each ROI using NumPy.
+
+### Fixed
+
+- Record the process ID and creation time before polling ImarisXT so a retry can reuse an instance that is still starting. Limit automatic recycling to positively identified sessions with verified idle scenes.
+- Preserve active Imaris documents during self-check and clear the synthetic dataset after a failed check.
+- Surface conflicting field status and ROI edits together. Allow draft export when another session has deleted a field.
+- Pause with the original field error when a session cannot be safely recycled. Keep the worker running while Imaris CPU time shows continuing activity.
+- Keep delivery recovery available until both Excel and IMS outputs are published and batch completion is recorded.
+
 ## [0.5.0] - 2026-11-28
 
 ### Changed
-- **Calibration-Free `fragment_sum` Aggregation**: Removed Imaris UI `Edit / Unify` screen calibration and Win32 click automation (`engine/session_profile.py`, `engine/native_session.py`, `CalibrationModal.tsx`, `/api/environment/cal*`, and `prepare` / `unify-preflight` worker modes). All Surface stage volumes are now aggregated directly via ImarisXT `GetStatisticsByName('Volume')` summation (`aggregation_mode = 'fragment_sum'`), eliminating window focus, DPI scaling, and UI drift failures. (The prior Unify workflow is preserved in branch/tag `v0.4.1-with-unify`.)
+- **Calibration-Free `fragment_sum` Aggregation**: Removed Imaris UI `Edit / Unify` screen calibration and Win32 click automation (`engine/session_profile.py`, `engine/native_session.py`, `CalibrationModal.tsx`, `/api/environment/cal*`, and `prepare` / `unify-preflight` worker modes). All Surface stage volumes are now aggregated directly via ImarisXT `GetStatisticsByName('Volume')` summation (`aggregation_mode = 'fragment_sum'`), eliminating window focus, DPI scaling, and UI drift failures. (The prior Unify workflow remains available in Git history at `551a26c`.)
 - **ROI-Scoped NumPy Vectorized Masking**: Upgraded `engine/xt_worker.py` `mask()` to pass the tight ROI bounding box into `s.GetMask()` and read/write only the ROI `[x0:x1, y0:y1, z0:z1]` sub-volumes instead of full-frame `X×Y×Z` buffers, vectorized with Python 3.7 `numpy==1.21.6` (`runtime/deps37`, `backend/portable-requirements-py37.txt`).
 - **Multi-Fragment HDF5 Readback Verification**: Updated `engine/inspect_ims.py`, `engine/verify_run.py`, and `completion_recovery.py` to sum per-object Surface volumes inside `.ims` HDF5 outputs and enforce exact `objects == intended['objects']` matching.
 - **Benchmark Validation (`MOAB2_ROI_Tool_Portable`, 94 fields / 136 ROIs)**: End-to-end runtime improved from `128.61 min` (`v0.4.1` Unify) to `41.06 min` (`3.13×` speedup) with `Pearson r > 0.9999997` across all four reconstruction stages and the phagocytic volume ratio.

@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -102,7 +103,7 @@ def path_for_io(path):
     return _win_long_path(path, force=False)
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, create_only=False):
     path = _win_long_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
@@ -111,6 +112,12 @@ def atomic_json(path, value):
             json.dump(value, f, ensure_ascii=False, indent=2, allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
+        if create_only:
+            if os.name == 'nt':
+                pending.rename(path)
+            else:
+                os.link(pending, path)
+            return
         last_err = None
         for attempt in range(5):
             try:
@@ -317,32 +324,39 @@ def migrate_state(raw):
     return migrated
 
 
+def read_project_json(path):
+    path = path_for_io(path)
+    for attempt in range(5):
+        try:
+            return json.loads(path.read_text(encoding='utf-8'))
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def _quarantine_corrupt_project(path):
     stamp = time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:6]
     dest = path.with_name('project.json.corrupt.' + stamp)
-    try:
-        os.replace(path, dest)
-        return str(dest)
-    except OSError:
-        return ''
+    os.replace(path_for_io(path), path_for_io(dest))
+    return str(dest)
 
 
 def _recover_from_history(hist_dir):
-    if not hist_dir.is_dir():
+    hist_dir = path_for_io(hist_dir)
+    try:
+        snaps = sorted(
+            (p for p in hist_dir.iterdir() if p.suffix == '.json' and p.name != 'last_reset_snapshot.json'),
+            reverse=True,
+        )
+    except FileNotFoundError:
         return None
-    snaps = sorted(
-        (
-            hp for hp in hist_dir.glob('*.json')
-            if hp.name != 'last_reset_snapshot.json' and not hp.name.endswith('.tmp')
-        ),
-        reverse=True,
-    )
     for snap in snaps:
         try:
-            parsed = json.loads(snap.read_text(encoding='utf-8'))
+            parsed = read_project_json(snap)
             if isinstance(parsed, dict) and isinstance(parsed.get('fields'), list):
                 return migrate_state(parsed), snap.name
-        except (OSError, ValueError, UnicodeDecodeError):
+        except (ValueError, FileNotFoundError):
             continue
     return None
 
@@ -350,75 +364,72 @@ def _recover_from_history(hist_dir):
 def state():
     with LOCK:
         p = DATA / 'project.json'
-        if not p.exists():
-            atomic_json(p, default_state())
         try:
-            raw = json.loads(p.read_text(encoding='utf-8'))
+            raw = read_project_json(p)
             if not isinstance(raw, dict):
                 raise ValueError('project.json 根对象不是 JSON 字典')
             return migrate_state(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, OSError) as exc:
-            quarantined = _quarantine_corrupt_project(p)
+        except FileNotFoundError as exc:
+            # Confirm the parent is reachable and the file really is absent.
+            path_for_io(p.parent).stat()
+            try:
+                path_for_io(p).lstat()
+            except FileNotFoundError:
+                fresh = default_state()
+                try:
+                    atomic_json(p, fresh, create_only=True)
+                except FileExistsError:
+                    return state()
+                return fresh
+            raise exc
+        except ValueError as exc:
+            # Look for a usable backup before moving the original. I/O errors leave it in place.
             recovered = _recover_from_history(DATA / 'history')
-            if recovered is not None:
-                restored, snap_name = recovered
-                restored['recovered_from_backup'] = {
-                    'at': now(),
-                    'snapshot': snap_name,
-                    'corrupt_file': quarantined,
-                    'error': str(exc),
-                }
-                logging.critical(
-                    'project.json damaged (%s); quarantined to %s and restored snapshot %s',
-                    exc,
-                    quarantined,
-                    snap_name,
-                )
-                atomic_json(p, restored)
-                return restored
-            fresh = default_state()
-            fresh['recovered_from_backup'] = {
-                'at': now(),
-                'snapshot': '',
-                'corrupt_file': quarantined,
-                'error': str(exc),
+            quarantined = _quarantine_corrupt_project(p)
+            restored, snap_name = recovered if recovered is not None else (default_state(), '')
+            restored['recovered_from_backup'] = {
+                'at': now(), 'snapshot': snap_name, 'corrupt_file': quarantined, 'error': str(exc),
             }
-            logging.critical(
-                'project.json damaged (%s); no valid history snapshot found, initialized fresh state',
-                exc,
-            )
-            atomic_json(p, fresh)
-            return fresh
+            logging.critical('project.json damaged (%s); quarantined to %s; history snapshot: %s',
+                             exc, quarantined, snap_name or '(none)')
+            atomic_json(p, restored)
+            return restored
 
 
 def commit(s):
     """Caller must hold LOCK. Preserve previous snapshots before atomic replacement."""
     previous = DATA / 'project.json'
-    if previous.exists():
-        old = None
+    try:
+        old = read_project_json(previous)
+        if not isinstance(old, dict):
+            raise ValueError('project.json 根对象不是 JSON 字典')
+    except FileNotFoundError as exc:
+        path_for_io(previous.parent).stat()
         try:
-            parsed = json.loads(previous.read_text(encoding='utf-8'))
-            if isinstance(parsed, dict):
-                old = parsed
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, OSError):
-            _quarantine_corrupt_project(previous)
-        if old is not None:
-            hist_dir = DATA / 'history'
-            rev_num = int(old.get('revision', 0)) if isinstance(old.get('revision'), int) else 0
-            atomic_json(hist_dir / ('%06d_%s.json' % (rev_num, uuid.uuid4().hex[:8])), old)
-            try:
-                snaps = sorted(
-                    p for p in hist_dir.glob('*.json')
-                    if p.name != 'last_reset_snapshot.json' and not p.name.endswith('.tmp')
-                )
-                if len(snaps) > 100:
-                    for stale in snaps[:-100]:
-                        stale.unlink(missing_ok=True)
-            except OSError:
-                pass
+            path_for_io(previous).lstat()
+        except FileNotFoundError:
+            old = None
+        else:
+            raise exc
+    if old is not None:
+        hist_dir = DATA / 'history'
+        rev_num = int(old.get('revision', 0)) if isinstance(old.get('revision'), int) else 0
+        atomic_json(hist_dir / ('%06d_%s.json' % (rev_num, uuid.uuid4().hex[:8])), old)
+        try:
+            snaps = sorted(
+                p for p in path_for_io(hist_dir).glob('*.json')
+                if p.name != 'last_reset_snapshot.json' and not p.name.endswith('.tmp')
+            )
+            for stale in snaps[:-100]:
+                stale.unlink(missing_ok=True)
+        except OSError:
+            pass
     s['revision'] += 1
     s['updated_at'] = now()
-    atomic_json(previous, s)
+    if old is None:
+        atomic_json(previous, s, create_only=True)
+    else:
+        atomic_json(previous, s)
     return s
 
 
@@ -621,13 +632,11 @@ def read_channel_volume(field, channel_index):
                 planes = []
                 for zi in range(z):
                     frame = np.asarray(f.read_frame(zi))
-                    if c_count > 1 and frame.ndim == 3:
-                        if frame.shape[0] == c_count:
+                    if c_count > 1:
+                        if frame.shape == (c_count, y, x):
                             frame = frame[channel_index]
-                        elif frame.shape[-1] == c_count:
-                            frame = frame[:, :, channel_index]
                         else:
-                            raise ValueError('ND2 帧通道维度异常：%s' % (frame.shape,))
+                            raise ValueError('[E_ND2_FRAME_AXES] 无法确认 ND2 帧的 C/Y/X 布局：%s' % (frame.shape,))
                     planes.append(frame)
                 arr = np.stack(planes, axis=0)
             else:
@@ -649,7 +658,10 @@ def read_channel_volume(field, channel_index):
 
 
 def prepare_preview(field):
-    dest = DATA / 'previews' / field['id']
+    from resources import safe_child
+    dest = safe_child(DATA / 'previews' / field['id'], DATA / 'previews')
+    if dest is None or dest.parent != DATA / 'previews':
+        raise ValueError('[E_PREVIEW_PATH] 浏览图目录无效')
     dest.mkdir(parents=True, exist_ok=True)
     if not field.get('source_sha256'):
         field['source_sha256'] = sha256(field['path'])
@@ -657,6 +669,16 @@ def prepare_preview(field):
     c_count = len(field['channels'])
     windows = []
     dtype_str = None
+
+    def save_png(pixels, name):
+        target = _win_long_path(dest / name)
+        staged = target.with_name('.preview-' + uuid.uuid4().hex + '.tmp')
+        try:
+            Image.fromarray(pixels).save(staged, format='PNG')
+            os.replace(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
+
     # Stream one channel at a time to reduce RAM footprint on 8 GB PCs.
     whole = read_volume(field) if field['format'] == 'OIB' else None
     try:
@@ -670,9 +692,9 @@ def prepare_preview(field):
             mip_acc = None
             for z in range(z_count):
                 sl = np.uint8(np.clip((raw[z].astype(np.float32) - lo) * scale, 0, 255))
-                Image.fromarray(sl).save(dest / ('c%d_z%d.png' % (c + 1, z + 1)))
+                save_png(sl, 'c%d_z%d.png' % (c + 1, z + 1))
                 mip_acc = sl if mip_acc is None else np.maximum(mip_acc, sl)
-            Image.fromarray(mip_acc).save(dest / ('c%d_mip.png' % (c + 1)))
+            save_png(mip_acc, 'c%d_mip.png' % (c + 1))
             del raw
     finally:
         del whole
@@ -756,12 +778,11 @@ def apply_edits(s, payload):
         m['confirmed'] = False  # confirmation is only assigned by explicit method confirmation
         m['template_defaults_acknowledged'] = False
     s['method'] = m
-    policy = copy.deepcopy(payload.get('z_policy', s.get('z_policy', {'mode': 'global', 'range': [1, 9]})))
+    old_policy = s.get('z_policy')
+    policy = copy.deepcopy(payload.get('z_policy', old_policy or {'mode': 'global', 'range': [1, 9]}))
     zrange = policy.get('range')
     if policy.get('mode') != 'global' or not isinstance(zrange, list) or len(zrange) != 2 or any(type(v) is not int for v in zrange) or not 1 <= zrange[0] <= zrange[1]:
         raise ValueError('全局 Z 范围必须为有效的起止层整数')
-    if any(f['rois'] and zrange[1] > f['size_xyz'][2] for f in s['fields']):
-        raise ValueError('全局 Z 范围超出已有选区的图像层数，请统一调整')
     s['z_policy'] = policy
     if 'project_name' in payload:
         pname = str(payload.get('project_name') or '').strip()[:80]
@@ -786,7 +807,7 @@ def apply_edits(s, payload):
         if sample != f['sample']:
             f['sample_parse'] = {'mode': 'manual', 'issues': [], 'at': now()}
         seen = set()
-        rois = incoming.get('rois', [])
+        rois = copy.deepcopy(incoming.get('rois', []))
         if not isinstance(rois, list):
             raise ValueError('ROI 列表格式错误')
         for r in rois:
@@ -811,6 +832,13 @@ def apply_edits(s, payload):
         f.update(sample=copy.deepcopy(sample), status=status, rois=copy.deepcopy(rois),
                  review_note=str(incoming.get('review_note', '')),
                  next_roi_number=max(int(incoming.get('next_roi_number', 1)), f['next_roi_number']))
+    if policy != old_policy:
+        for field in s['fields']:
+            for roi in field['rois']:
+                bounds = list(roi['roi'])
+                bounds[4:6] = zrange
+                roi_api(bounds, field['size_xyz'])
+                roi.update(roi=bounds, z_confirmed=True, z_source='global')
     return s
 
 
@@ -829,8 +857,12 @@ def deleted_source_keys(s):
 
 
 def register(paths):
+    from analysis_manager import idle_commit, is_busy
+
+    if is_busy():
+        raise ValueError('统计运行中，请先结束当前批次再添加原图')
     inspected = [inspect_source(p) for p in paths]
-    with LOCK:
+    with idle_commit('统计已开始，本次原图添加未保存'), LOCK:
         s = state()
         if any(source_key(f['path']) in deleted_source_keys(s) for f in inspected):
             raise ValueError('所选原图已从视野列表删除，请使用“恢复上次删除”恢复其原有选区')
@@ -839,7 +871,11 @@ def register(paths):
         for f in inspected:
             same_path=next((row for row in s['fields'] if Path(row['path']).resolve()==Path(f['path']).resolve()),None)
             if same_path is not None:
-                if same_path.get('source_sha256') not in (None,f['source_sha256']):raise ValueError('同一路径的原图内容已改变，保留旧选区，请核对来源：'+f['name'])
+                if same_path.get('source_sha256') not in (None, f['source_sha256']):
+                    raise ValueError('同一路径的原图内容已改变，保留旧选区，请核对来源：' + f['name'])
+                if same_path['rois'] and any(same_path.get(key) != f.get(key)
+                                             for key in ('size_xyz', 'channels', 'spacing_xyz_um')):
+                    raise ValueError('原图尺寸、通道或物理标定已改变，已保留原有选区：' + f['name'])
                 same_path.update(source_size=f['source_size'],source_mtime_ns=f['source_mtime_ns'],source_sha256=f['source_sha256'])
                 continue
             if f['id'] not in known:
@@ -880,8 +916,17 @@ def import_review(obj):
         by = {f['id']: f for f in s['fields']}
         edits = []
         for f in obj.get('fields', []):
-            if f['id'] not in by or by[f['id']]['source_sha256'] != f.get('source_sha256'):
-                raise ValueError('导入包含未登记或内容不匹配的源文件，请先添加同一原图')
+            current = by.get(f['id'])
+            expected = f.get('source_sha256')
+            if current is None or not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
+                raise ValueError('导入包含未登记的视野或缺少有效原图 SHA-256，请先核验同一原图')
+            if current.get('source_sha256') is None:
+                unchanged(current)
+                if sha256(current['path']) == expected:
+                    current['source_sha256'] = expected
+            if current.get('source_sha256') != expected:
+                raise ValueError('导入的原图内容与项目记录不一致')
+            unchanged(current, full=True)
             edits.append(f)
         payload = {'revision': s['revision'], 'method': obj['method'], 'fields': edits,
                    'z_policy': obj.get('z_policy', s.get('z_policy'))}
@@ -945,81 +990,86 @@ def resolved_export_sample(field, org_mode, ordered_index, identities, check_hie
 def freeze(skip_paths=None, output_dir=None, project_snapshot=None):
     with LOCK:
         s = copy.deepcopy(project_snapshot) if project_snapshot is not None else state()
-        skip_set = {str(Path(p).resolve()) for p in (skip_paths or ())}
-        skipped_completed = []
-        import sample_registry
-        cfg = sample_registry.configuration(s)
-        org_mode = cfg.get('organization_mode', 'hierarchy')
-        review=sample_registry.report(s)
-        waiting=[{'id':f['id'],'image':f['name'],'path':f['path'],**f['sample'],'roi_count':len(f['rois']),'reasons':review[f['id']]['reasons']} for f in s['fields'] if review[f['id']]['needs_review']]
-        alternatives=[{'id':f['id'],'image':f['name'],'path':f['path'],**f['sample'],'roi_count':len(f['rois']),'reasons':review[f['id']]['reasons']} for f in s['fields'] if review[f['id']]['source_alternative']]
-        if not s['method'].get('confirmed'):
-            raise ValueError('请先明确确认通道对应关系和参数方案')
-        if org_mode == 'hierarchy':
-            sample_keys = {}
-            for f in s['fields']:
-                if not review[f['id']]['eligible']:
-                    continue
-                if f['status'] != 'selected' or not any(r['decision'] == 'keep' for r in f['rois']):
-                    continue
-                key = tuple(f['sample'][k] for k in ('group', 'mouse_id', 'section_id', 'field_id'))
-                if key in sample_keys and sample_keys[key] != f['path']:
-                    raise ValueError('多个原图使用了相同的组别/小鼠/脑片/视野编号，请核对：' + f['name'])
-                sample_keys[key] = f['path']
-        kept = []
-        identities = {}
-        ordered_fields = sorted(s['fields'], key=lambda f: sample_registry._nat_key(f.get('name', ''))) if org_mode == 'filename_order' else s['fields']
-        for f_idx, f in enumerate(ordered_fields, start=1):
+    skip_set = {str(Path(p).resolve()) for p in (skip_paths or ())}
+    skipped_completed = []
+    import sample_registry
+    cfg = sample_registry.configuration(s)
+    org_mode = cfg.get('organization_mode', 'hierarchy')
+    review=sample_registry.report(s)
+    waiting=[{'id':f['id'],'image':f['name'],'path':f['path'],**f['sample'],'roi_count':len(f['rois']),'reasons':review[f['id']]['reasons']} for f in s['fields'] if review[f['id']]['needs_review']]
+    alternatives=[{'id':f['id'],'image':f['name'],'path':f['path'],**f['sample'],'roi_count':len(f['rois']),'reasons':review[f['id']]['reasons']} for f in s['fields'] if review[f['id']]['source_alternative']]
+    if not s['method'].get('confirmed'):
+        raise ValueError('请先明确确认通道对应关系和参数方案')
+    if org_mode == 'hierarchy':
+        sample_keys = {}
+        for f in s['fields']:
             if not review[f['id']]['eligible']:
                 continue
-            if f['status'] != 'selected':
+            if f['status'] != 'selected' or not any(r['decision'] == 'keep' for r in f['rois']):
                 continue
-            if org_mode == 'hierarchy' and any(not v.strip() for v in f['sample'].values()):
-                raise ValueError('请补齐样本信息：' + f['name'])
-            export_sample = resolved_export_sample(f, org_mode, f_idx, identities, check_hierarchy_duplicate=(org_mode == 'hierarchy'))
-            if str(Path(f['path']).resolve()) in skip_set:
-                skipped_completed.append({'id': f['id'], 'image': f['name'], 'path': f['path']})
+            key = tuple(f['sample'][k] for k in ('group', 'mouse_id', 'section_id', 'field_id'))
+            if key in sample_keys and sample_keys[key] != f['path']:
+                raise ValueError('多个原图使用了相同的组别/小鼠/脑片/视野编号，请核对：' + f['name'])
+            sample_keys[key] = f['path']
+    s['method'] = validate_method(s['method'], s['fields'])
+    kept = []
+    identities = {}
+    ordered_fields = sorted(s['fields'], key=lambda f: sample_registry._nat_key(f.get('name', ''))) if org_mode == 'filename_order' else s['fields']
+    for f_idx, f in enumerate(ordered_fields, start=1):
+        if not review[f['id']]['eligible']:
+            continue
+        if f['status'] != 'selected' or not any(r['decision'] == 'keep' for r in f['rois']):
+            continue
+        if org_mode == 'hierarchy' and any(not v.strip() for v in f['sample'].values()):
+            raise ValueError('请补齐样本信息：' + f['name'])
+        export_sample = resolved_export_sample(f, org_mode, f_idx, identities, check_hierarchy_duplicate=(org_mode == 'hierarchy'))
+        if str(Path(f['path']).resolve()) in skip_set:
+            skipped_completed.append({'id': f['id'], 'image': f['name'], 'path': f['path']})
+            continue
+        if not f.get('source_sha256'):
+            raise ValueError('请先打开此视野生成预览并核验原图：' + f['name'])
+        unchanged(f, full=True)
+        for r in f['rois']:
+            if r['decision'] != 'keep':
                 continue
-            if not f.get('source_sha256'):
-                raise ValueError('请先打开此视野生成预览并核验原图：' + f['name'])
-            unchanged(f, full=True)
-            for r in f['rois']:
-                if r['decision'] != 'keep':
+            roi_api(r['roi'], f['size_xyz'])
+            if not r.get('z_confirmed'):
+                raise ValueError('ROI 的 Z 范围尚未明确确认')
+            if s['z_policy']['mode'] == 'global' and r['roi'][4:6] != s['z_policy']['range']:
+                raise ValueError('ROI 的 Z 范围与已确认的全局 Z 不一致，请检查选区：' + f['name'])
+            if any(v['channel'] > len(f['channels']) for v in s['method']['roles'].values()):
+                raise ValueError('通道配置超出此文件范围：' + f['name'])
+            xy = r['roi']
+            flags = []
+            if xy[0] == 1 or xy[1] == f['size_xyz'][0] or xy[2] == 1 or xy[3] == f['size_xyz'][1]:
+                flags.append('ROI 框到达 XY 采集边缘；目标是否截断需人工判断')
+            if xy[4] == 1 or xy[5] == f['size_xyz'][2]:
+                flags.append('ROI 范围含 Z 采集边界；不等于已证实目标接触边界')
+            for other in f['rois']:
+                if other['id'] == r['id'] or other['decision'] != 'keep':
                     continue
-                roi_api(r['roi'], f['size_xyz'])
-                if not r.get('z_confirmed'):
-                    raise ValueError('ROI 的 Z 范围尚未明确确认')
-                if any(v['channel'] > len(f['channels']) for v in s['method']['roles'].values()):
-                    raise ValueError('通道配置超出此文件范围：' + f['name'])
-                xy = r['roi']
-                flags = []
-                if xy[0] == 1 or xy[1] == f['size_xyz'][0] or xy[2] == 1 or xy[3] == f['size_xyz'][1]:
-                    flags.append('ROI 框到达 XY 采集边缘；目标是否截断需人工判断')
-                if xy[4] == 1 or xy[5] == f['size_xyz'][2]:
-                    flags.append('ROI 范围含 Z 采集边界；不等于已证实目标接触边界')
-                for other in f['rois']:
-                    if other['id'] == r['id'] or other['decision'] != 'keep':
-                        continue
-                    b = other['roi']
-                    if all(max(xy[2*k], b[2*k]) <= min(xy[2*k+1], b[2*k+1]) for k in range(3)):
-                        flags.append('与 %s 的三维框相交，未据此证明信号重复' % other['id'])
-                kept.append({'key': f['id'] + '/' + r['id'], 'image': f['name'], 'path': f['path'],
-                             **export_sample, 'candidate_id': r['id'], 'roi': r['roi'],
-                             'source_sha256': f['source_sha256'], 'size_xyz': f['size_xyz'],
-                             'spacing_xyz_um': f['spacing_xyz_um'], 'source_format': f['format'],
-                             'roi_api_if_native_order': roi_api(r['roi'], f['size_xyz']),
-                             'native_mapping_status': 'native_ims' if f['format'] == 'IMS' else 'conversion_required_and_axis_mapping_unverified',
-                             'selection_method': 'manual_final_rectangle', 'review': copy.deepcopy(r), 'flags': flags})
-        if not kept:
-            if skipped_completed:
-                raise ValueError('当前所选的 %d 个视野均已重构并完成数据输出，无需重复统计（如需合并生成全量表，请取消勾选“跳过已重构并出数的视野”）' % len(skipped_completed))
-            raise ValueError('没有可统计的已纳入 ROI；'+('有 %d 个待核对视野，请先补正样本信息或指定重复文件的统计来源。'%len(waiting) if waiting else '请先框选 ROI。'))
+                b = other['roi']
+                if all(max(xy[2*k], b[2*k]) <= min(xy[2*k+1], b[2*k+1]) for k in range(3)):
+                    flags.append('与 %s 的三维框相交，未据此证明信号重复' % other['id'])
+            kept.append({'key': f['id'] + '/' + r['id'], 'image': f['name'], 'path': f['path'],
+                         **export_sample, 'candidate_id': r['id'], 'roi': r['roi'],
+                         'source_sha256': f['source_sha256'], 'size_xyz': f['size_xyz'],
+                         'spacing_xyz_um': f['spacing_xyz_um'], 'source_format': f['format'],
+                         'roi_api_if_native_order': roi_api(r['roi'], f['size_xyz']),
+                         'native_mapping_status': 'native_ims' if f['format'] == 'IMS' else 'conversion_required_and_axis_mapping_unverified',
+                         'selection_method': 'manual_final_rectangle', 'review': copy.deepcopy(r), 'flags': flags})
+    if not kept:
+        if skipped_completed:
+            raise ValueError('当前所选的 %d 个视野均已重构并完成数据输出，无需重复统计（如需合并生成全量表，请取消勾选“跳过已重构并出数的视野”）' % len(skipped_completed))
+        raise ValueError('没有可统计的已纳入 ROI；'+('有 %d 个待核对视野，请先补正样本信息或指定重复文件的统计来源。'%len(waiting) if waiting else '请先框选 ROI。'))
+    with LOCK:
+        if project_snapshot is None and state()['revision'] != s['revision']:
+            raise ValueError('REVISION_CONFLICT：冻结期间项目已更新，请刷新后重试')
         runid = time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:6]
         out = DATA / 'runs' / runid
         if output_dir:
             from engine.output_route import reserve
             out = reserve(output_dir, s['fields'])
-        s['method'] = validate_method(s['method'], s['fields'])
         snapshot = copy.deepcopy(s)
         project_name = infer_project_name(s)
         digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()

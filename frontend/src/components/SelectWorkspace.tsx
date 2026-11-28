@@ -79,6 +79,8 @@ interface SelectWorkspaceProps {
   onOrgModeChange: (m: OrgMode) => void
   onOpenDirectories: () => void
   onPreparePreview: (fieldId: string) => void
+  onSampleSaveError: (error: unknown) => void
+  shortcutsBlocked?: boolean
   preparingPreview: boolean
   previewVersion: number
   canUndoReset: boolean
@@ -125,6 +127,8 @@ export const SelectWorkspace: React.FC<SelectWorkspaceProps> = ({
   onOrgModeChange,
   onOpenDirectories,
   onPreparePreview,
+  onSampleSaveError,
+  shortcutsBlocked = false,
   preparingPreview,
   previewVersion,
   canUndoReset,
@@ -182,21 +186,20 @@ export const SelectWorkspace: React.FC<SelectWorkspaceProps> = ({
     }
   }, [activeField?.id, activeField?.sample?.group, activeField?.sample?.mouse_id, activeField?.sample?.section_id, activeField?.sample?.field_id])
 
-  // Keyboard shortcuts: Tab (Zen), B/V/H/M/F/Delete/Ctrl+Z
+  // Workspace keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = document.activeElement?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      if (shortcutsBlocked || e.defaultPrevented || e.isComposing) return
+      const target = document.activeElement
+      if (target instanceof HTMLElement && (target.isContentEditable ||
+        ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(target.tagName))) return
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         if (canUndoRoi) onUndoRoi()
         return
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return
-      if (e.key === 'Tab') {
-        e.preventDefault()
-        setZenMode((z) => !z)
-      } else if (e.key.toLowerCase() === 'b') {
+      if (e.key.toLowerCase() === 'b') {
         setTool('draw')
       } else if (e.key.toLowerCase() === 'v') {
         setTool('select')
@@ -218,7 +221,7 @@ export const SelectWorkspace: React.FC<SelectWorkspaceProps> = ({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [activeField, activeRoi, canUndoRoi, onDeleteRoi, onUndoRoi])
+  }, [activeField, activeRoi, canUndoRoi, onDeleteRoi, onUndoRoi, shortcutsBlocked])
 
   useEffect(() => {
     setInlineNoteOpen(false)
@@ -548,7 +551,7 @@ export const SelectWorkspace: React.FC<SelectWorkspaceProps> = ({
           )}
           <button
             onClick={() => setZenMode((z) => !z)}
-            title="禅模式：隐藏/显示四周浮卡 (Tab)"
+            title="禅模式：隐藏或显示四周浮卡"
             aria-label={zenMode ? '退出禅模式' : '进入禅模式'}
             className="flex items-center gap-1.5 px-2.5 h-8 rounded-lg text-[11.5px] font-medium hover:bg-white/10"
             style={{
@@ -559,7 +562,6 @@ export const SelectWorkspace: React.FC<SelectWorkspaceProps> = ({
           >
             {zenMode ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
             <span className="hidden md:inline">{zenMode ? '退出禅模式' : '禅模式'}</span>
-            <kbd className="px-1 py-0.2 rounded bg-white/10 text-[10px] font-mono-num">Tab</kbd>
           </button>
           {!zenMode && (
             <button
@@ -1040,6 +1042,8 @@ export const SelectWorkspace: React.FC<SelectWorkspaceProps> = ({
                   setSavingSample(true)
                   try {
                     await onSaveSampleManual(activeField.id, sampleDraft, false)
+                  } catch (error) {
+                    onSampleSaveError(error)
                   } finally {
                     setSavingSample(false)
                   }
@@ -1056,6 +1060,8 @@ export const SelectWorkspace: React.FC<SelectWorkspaceProps> = ({
                       setSavingSample(true)
                       try {
                         await onSaveSampleManual(activeField.id, sampleDraft, true)
+                      } catch (error) {
+                        onSampleSaveError(error)
                       } finally {
                         setSavingSample(false)
                       }

@@ -1,12 +1,12 @@
 {
-  "version": "0.5.0",
-  "built_at": "2026-11-28T11:24:33.193Z",
+  "version": "0.5.1",
+  "built_at": "2026-11-28T15:14:40.966Z",
   "source": "moab2-studio",
   "license_file": "THIRD_PARTY_LICENSES.txt",
   "files": {
-    "index.html": "c59c62cd31abf6b56f0ab5d190d6eab20d627cad84684a8c9f8d1d746dd99b37",
+    "index.html": "ea54fa11e9a5f8402f2314ef737f6993a74c452ebd3c14ba67d940f3282577aa",
     "favicon.svg": "e6968058091f23a6a77d8a77cf9e217ba6d189e74ca76f39178f97cd1f2f538d",
-    "assets/index-CHgIkApS.js": "9956a821e7efbdfd3ea192b83e17629221b43e1f68dd200ff5d13072efbc2113",
+    "assets/index-BHJaDke5.js": "483620c03a5d7f9508bf31948097cf489c37a7f5ca4728426ab06ecff2896615",
     "assets/index-DppEjDOV.css": "6e9449771a29dbf9e083d227b63eabbc12b506c76324819c62b3c46962b40a0a",
     "THIRD_PARTY_LICENSES.txt": "4aa0e6470e59be8c1c2b8432e2b196d592d17d614742b0d50cfe5cb69e4e4ac7"
   }

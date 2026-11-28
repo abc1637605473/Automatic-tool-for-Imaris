@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import uuid
@@ -27,36 +28,35 @@ def has_restore_snapshot():
 def _safe_remove_dir_contents(folder: Path, allowed_root: Path):
     removed_bytes = 0
     removed_files = 0
-    if not folder.is_dir():
+    boundary = resources.safe_child(folder, allowed_root)
+    if boundary is None:
+        raise ValueError('拒绝清理缓存边界之外或经过联接的路径：%s' % folder)
+    if not boundary.is_dir():
         return removed_bytes, removed_files
-    resolved_folder = folder.resolve()
-    if resolved_folder != allowed_root and allowed_root not in resolved_folder.parents:
-        raise ValueError('拒绝清理工具目录之外的路径：%s' % folder)
-    for root, dirs, files in os.walk(resolved_folder, topdown=False, followlinks=False):
-        root_p = Path(root).resolve()
-        if allowed_root not in root_p.parents and root_p != allowed_root:
-            continue
-        for fname in files:
-            fp = root_p / fname
-            try:
-                if fp.is_symlink() or not fp.is_file():
-                    continue
-                if not resources.exclusive_available(fp):
-                    continue
-                sz = fp.stat().st_size
-                fp.unlink()
-                removed_bytes += sz
+    children = []
+    for location, dirs, files in os.walk(boundary, topdown=True, followlinks=False):
+        root = Path(location)
+        dirs[:] = [name for name in dirs if resources.safe_child(root / name, boundary) is not None]
+        children.extend(root / name for name in dirs)
+        for name in files:
+            size = resources.remove_scratch(root / name, boundary)
+            if size is not None:
+                removed_bytes += size
                 removed_files += 1
-            except OSError:
-                continue
-        for dname in dirs:
-            dp = root_p / dname
+    for path in reversed(children):
+        if resources.safe_child(path, boundary) is not None:
             try:
-                if not dp.is_symlink() and dp.is_dir() and not any(dp.iterdir()):
-                    dp.rmdir()
+                path.rmdir()
             except OSError:
-                continue
+                pass
     return removed_bytes, removed_files
+
+
+def _copy_legacy_tree(source, destination):
+    def ignore_links(directory, names):
+        return [name for name in names if resources.safe_child(Path(directory) / name, source) is None]
+
+    shutil.copytree(source, destination, ignore=ignore_links)
 
 
 def reset_internal(options: dict):
@@ -72,12 +72,12 @@ def reset_internal(options: dict):
     with core.LOCK:
         cur_state = core.state()
         cur_dirs = directories.config()
-        # Save atomic undo snapshot before modifying anything
-        core.atomic_json(_snapshot_path(), {
-            'saved_at': core.now(),
-            'project': copy.deepcopy(cur_state),
-            'directories': copy.deepcopy(cur_dirs),
-        })
+        if clear_dirs or clear_rois or reset_groups:
+            core.atomic_json(_snapshot_path(), {
+                'saved_at': core.now(),
+                'project': copy.deepcopy(cur_state),
+                'directories': copy.deepcopy(cur_dirs),
+            })
 
         next_state = copy.deepcopy(cur_state)
         mutated_state = False
@@ -152,12 +152,13 @@ def reset_internal(options: dict):
 
 def restore_last_reset():
     snap_path = _snapshot_path()
-    if not snap_path.is_file():
-        raise ValueError('没有可恢复的历史清空快照')
-    snap = json.loads(snap_path.read_text(encoding='utf-8'))
     with core.LOCK:
+        try:
+            snap = core.read_project_json(snap_path)
+        except FileNotFoundError:
+            raise ValueError('没有可恢复的历史清空快照') from None
         cur = core.state()
-        restored = copy.deepcopy(snap['project'])
+        restored = core.migrate_state(snap['project'])
         restored['revision'] = cur.get('revision', 0)
         # Re-verify preview PNG existence on disk (cache may have been cleared in the reset)
         for f in restored.get('fields', []):
@@ -313,6 +314,18 @@ def import_legacy_directory(source_path: str):
 
     if not isinstance(incoming_proj, dict) or not isinstance(incoming_proj.get('fields'), list):
         raise ValueError('[E_LEGACY_FORMAT] 旧版 project.json 格式无效（缺少 fields 列表）')
+    imported_fields = [*incoming_proj['fields']]
+    for deletion in incoming_proj.get('deleted_field_batches') or ():
+        if not isinstance(deletion, dict) or not isinstance(deletion.get('fields'), list):
+            raise ValueError('[E_LEGACY_FORMAT] 旧项目的删除历史格式无效')
+        imported_fields.extend(deletion['fields'])
+    for field in imported_fields:
+        if (not isinstance(field, dict) or not isinstance(field.get('id'), str)
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', field['id'])):
+            raise ValueError('[E_LEGACY_FIELD_ID] 旧项目包含无效视野编号，已拒绝导入')
+    field_ids = [field['id'] for field in incoming_proj['fields']]
+    if len(field_ids) != len(set(field_ids)):
+        raise ValueError('[E_LEGACY_FIELD_ID] 旧项目包含重复视野编号')
     incoming_proj = core.migrate_state(incoming_proj)
     import_warnings = []
 
@@ -355,7 +368,11 @@ def import_legacy_directory(source_path: str):
             base['z_policy'] = copy.deepcopy(incoming_proj['z_policy'])
         if isinstance(incoming_proj.get('method'), dict):
             try:
-                m = core.validate_method(incoming_proj['method'], incoming_proj['fields'])
+                candidate = copy.deepcopy(incoming_proj['method'])
+                if core.execution_method_profile(candidate) != core.execution_method_profile(core.default_state()['method']):
+                    import_warnings.append('已沿用旧项目的通道及阈值，执行方式已更新，请重新确认分析方案。')
+                candidate.update(volume_aggregation=core.VOLUME_AGGREGATION, mask_scope=core.MASK_SCOPE)
+                m = core.validate_method(candidate, incoming_proj['fields'])
                 m['confirmed'] = False
                 m['template_defaults_acknowledged'] = False
                 base['method'] = m
@@ -382,21 +399,33 @@ def import_legacy_directory(source_path: str):
             fid = str(f.get('id') or '')
             if not fid:
                 continue
-            src_p = legacy_previews / fid
-            dst_p = target_previews / fid
-            if src_p.is_dir() and any(src_p.glob('*.png')):
-                dst_p.mkdir(parents=True, exist_ok=True)
-                for png in src_p.glob('*.png'):
-                    if png.is_symlink() or not png.is_file():
-                        continue
+            src_p = resources.safe_child(legacy_previews / fid, legacy_data)
+            dst_p = resources.safe_child(target_previews / fid, core.DATA)
+            f['preview_ready'] = False
+            if src_p is None or dst_p is None:
+                import_warnings.append('已跳过经过联接的浏览图目录：' + fid)
+                continue
+            copied = False
+            for png in src_p.glob('*.png'):
+                src_file = resources.safe_child(png, src_p)
+                dst_file = resources.safe_child(dst_p / png.name, dst_p)
+                if src_file is None or dst_file is None or not src_file.is_file():
+                    continue
+                try:
+                    dst_p.mkdir(parents=True, exist_ok=True)
+                    pending = dst_p / ('.preview-' + uuid.uuid4().hex + '.tmp')
                     try:
-                        shutil.copy2(png, dst_p / png.name)
-                    except OSError:
-                        pass
-                f['preview_ready'] = True
+                        shutil.copy2(src_file, pending)
+                        os.replace(pending, dst_file)
+                    finally:
+                        pending.unlink(missing_ok=True)
+                    copied = True
+                except OSError:
+                    continue
+            if copied:
                 copied_previews += 1
-            elif not (dst_p.is_dir() and any(dst_p.glob('*.png'))):
-                f['preview_ready'] = False
+            f['preview_ready'] = any(resources.safe_child(item, dst_p) is not None
+                                     and item.is_file() for item in dst_p.glob('*.png'))
 
         # 2. Migrate historical data/runs/ and rewrite internal absolute paths (without altering execution_manifest.json)
         replacements = [(str(legacy_data.resolve()), str(core.DATA.resolve()))]
@@ -406,16 +435,16 @@ def import_legacy_directory(source_path: str):
 
         legacy_runs = legacy_data / 'runs'
         target_runs = core.DATA / 'runs'
-        if legacy_runs.is_dir():
+        if resources.safe_child(legacy_runs, legacy_data) is not None and legacy_runs.is_dir():
             target_runs.mkdir(parents=True, exist_ok=True)
             for run_entry in sorted(legacy_runs.iterdir()):
-                if not run_entry.is_dir() or run_entry.is_symlink():
+                if resources.safe_child(run_entry, legacy_runs) is None or not run_entry.is_dir():
                     continue
                 dst_run = target_runs / run_entry.name
-                if dst_run.exists():
+                if resources.safe_child(dst_run, core.DATA) is None or dst_run.exists():
                     continue
                 try:
-                    shutil.copytree(run_entry, dst_run, symlinks=False)
+                    _copy_legacy_tree(run_entry, dst_run)
                     _rewrite_run_metadata(dst_run, replacements)
                     copied_runs += 1
                 except OSError as exc:
@@ -446,17 +475,18 @@ def import_legacy_directory(source_path: str):
         if legacy_root is not None:
             legacy_outputs = legacy_root / 'outputs'
             target_outputs = core.ROOT / 'outputs'
-            if legacy_outputs.is_dir() and legacy_outputs.resolve() != target_outputs.resolve():
+            if (resources.safe_child(legacy_outputs, legacy_root) is not None and legacy_outputs.is_dir()
+                    and legacy_outputs.resolve() != target_outputs.resolve()):
                 target_outputs.mkdir(parents=True, exist_ok=True)
                 for out_entry in sorted(legacy_outputs.iterdir()):
-                    if out_entry.is_symlink():
+                    if resources.safe_child(out_entry, legacy_outputs) is None:
                         continue
                     dst_out = target_outputs / out_entry.name
-                    if dst_out.exists():
+                    if resources.safe_child(dst_out, core.ROOT) is None or dst_out.exists():
                         continue
                     try:
                         if out_entry.is_dir():
-                            shutil.copytree(out_entry, dst_out, symlinks=False)
+                            _copy_legacy_tree(out_entry, dst_out)
                         elif out_entry.is_file():
                             shutil.copy2(out_entry, dst_out)
                         else:

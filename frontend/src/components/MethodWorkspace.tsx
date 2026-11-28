@@ -15,6 +15,7 @@ interface MethodWorkspaceProps {
   method: BackendMethod
   methodWarnings?: string[]
   fields: BackendField[]
+  isRunning?: boolean
   onSaveMethod: (next: BackendMethod, confirm: boolean, acknowledgeTemplateDefaults?: boolean) => Promise<void>
   onOpenDrawer: (d: DrawerType) => void
   onError: (err: unknown) => void
@@ -51,6 +52,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
   method,
   methodWarnings = [],
   fields,
+  isRunning = false,
   onSaveMethod,
   onOpenDrawer,
   onError,
@@ -111,6 +113,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
   }
 
   const handleSave = async (confirm: boolean) => {
+    if (isRunning) return
     const vals = Object.values(draft.roles)
     if (
       vals.some((r) => !r.protein.trim() || !Number.isFinite(r.threshold) || r.threshold < 0) ||
@@ -131,7 +134,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
     }
     setSaving(true)
     try {
-      await onSaveMethod({ ...draft, confirmed: false }, confirm, presetVerified)
+      await onSaveMethod(dirty ? { ...draft, confirmed: false } : method, confirm, presetVerified)
       setDirty(false)
     } catch (e) {
       onError(e)
@@ -187,7 +190,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || isRunning}
             onClick={applyExamplePreset}
             title="一键填入 MOAB2 示例预设（IBA1 Ch3=1200, CD68 Ch4=1881, MOAB2 Ch2=1481）"
             className="flex items-center gap-1.5 px-2.5 h-8 rounded-lg border text-[12px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
@@ -197,7 +200,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
             载入示例预设
           </button>
           <button
-            disabled={saving}
+            disabled={saving || isRunning}
             onClick={() => handleSave(false)}
             className="flex items-center gap-1.5 px-3 h-8 rounded-lg border text-[12.5px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
             style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-hairline)' }}
@@ -206,7 +209,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
             保存草稿
           </button>
           <button
-            disabled={saving}
+            disabled={saving || isRunning}
             onClick={() => handleSave(true)}
             className="flex items-center gap-1.5 px-3.5 h-8 rounded-lg text-[12.5px] font-medium text-white disabled:opacity-50"
             style={{ background: 'var(--accent)' }}
@@ -217,6 +220,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
         </div>
       </div>
 
+      {isRunning && <p role="status">当前批次正在运行，分析方案暂时锁定。</p>}
       {/* Status Banner */}
       <div
         className="px-4 py-2.5 rounded-xl border flex flex-col gap-2 text-[12.5px]"
@@ -242,6 +246,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
         {(!isConfirmed || !presetVerified) && isUsingExampleDefaults && (
           <label className="flex items-center gap-2 pt-1.5 border-t border-amber-500/20 text-[12px] cursor-pointer select-none">
             <input
+              disabled={isRunning}
               type="checkbox"
               checked={presetVerified}
               onChange={(e) => setPresetVerified(e.target.checked)}
@@ -356,6 +361,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
               <label className="block space-y-1 text-[12px]">
                 <span style={{ color: 'var(--text-muted)' }}>蛋白标记名</span>
                 <input
+              disabled={isRunning}
                   value={role.protein}
                   onChange={(e) => updateRole(meta.key, { protein: e.target.value })}
                   className="w-full h-8 px-2.5 rounded-lg border outline-none"
@@ -366,6 +372,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
               <label className="block space-y-1 text-[12px]">
                 <span style={{ color: 'var(--text-muted)' }}>原始通道映射（1-based）</span>
                 <select
+              disabled={isRunning}
                   value={role.channel}
                   onChange={(e) => updateRole(meta.key, { channel: Number(e.target.value) })}
                   className="w-full h-8 px-2.5 rounded-lg border outline-none"
@@ -392,6 +399,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
                   )}
                 </div>
                 <input
+              disabled={isRunning}
                   type="number"
                   min={0}
                   step="any"
@@ -419,6 +427,7 @@ export const MethodWorkspace: React.FC<MethodWorkspaceProps> = ({
           <label className="flex items-center justify-between gap-2 text-[12px]">
             <span style={{ color: 'var(--text-secondary)' }}>表面平滑粒度 (µm)</span>
             <input
+              disabled={isRunning}
               type="number"
               step={0.01}
               min={0}

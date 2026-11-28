@@ -347,7 +347,12 @@ export function reconcileServerState(input: ReconcileStateInput): ReconcileState
       if (ancField && sameJson(localField, ancField)) {
         continue
       }
-      mergedFields.push(localField)
+      conflicts.push({
+        path: `fields.${localField.id}.__deleted__`,
+        label: `${localField.name} · 服务端已删除此视野`,
+        localValue: localField,
+        serverValue: null,
+      })
       continue
     }
     const baseNextNum = Math.max(localField.next_roi_number ?? 1, srvField.next_roi_number ?? 1)
@@ -360,12 +365,6 @@ export function reconcileServerState(input: ReconcileStateInput): ReconcileState
       baseNextNum,
       conflicts
     )
-    if (Object.keys(roiMerge.remapped).length > 0) {
-      remappedRoiIds[localField.id] = roiMerge.remapped
-    }
-    if (roiMerge.foldedRemote.length > 0) {
-      foldedRemoteRoiIds[localField.id] = roiMerge.foldedRemote
-    }
     const mergedStatus = ancField
       ? mergeScalar(ancField.status, localField.status, srvField.status)
       : localField.status
@@ -408,7 +407,7 @@ export function reconcileServerState(input: ReconcileStateInput): ReconcileState
           conflicts
         )
       : localField.sample
-    mergedFields.push({
+    const mergedField: BackendField = {
       ...localField,
       preview_ready: srvField.preview_ready,
       source_sha256: srvField.source_sha256,
@@ -424,7 +423,25 @@ export function reconcileServerState(input: ReconcileStateInput): ReconcileState
       sample: mergedSample as BackendField['sample'],
       next_roi_number: roiMerge.nextRoiNumber,
       rois: roiMerge.rois,
-    })
+    }
+    if (normalizeMergedFieldStatus(mergedField) !== mergedField.status) {
+      conflicts.push({
+        path: `fields.${localField.id}.__status_rois__`,
+        label: `${localField.name} · 视野状态与 ROI 修改冲突`,
+        localValue: { status: localField.status, rois: localField.rois },
+        serverValue: { status: srvField.status, rois: srvField.rois },
+      })
+      mergedField.status = localField.status
+      mergedField.rois = localField.rois
+    } else {
+      if (Object.keys(roiMerge.remapped).length > 0) {
+        remappedRoiIds[localField.id] = roiMerge.remapped
+      }
+      if (roiMerge.foldedRemote.length > 0) {
+        foldedRemoteRoiIds[localField.id] = roiMerge.foldedRemote
+      }
+    }
+    mergedFields.push(mergedField)
   }
 
   for (const srvField of server.fields) {
@@ -857,6 +874,16 @@ export function applyFieldUndo(field: BackendField, entry: RoiUndoEntry): ApplyF
  * Resolve a merged project snapshot by choosing either local or server values for
  * same-leaf conflicts, and advancing revision to the authoritative server revision.
  */
+function normalizeMergedFieldStatus(field: BackendField): BackendField['status'] {
+  if (field.rois.some((roi) => roi.decision === 'keep')) return 'selected'
+  if (field.rois.length && (field.status === 'empty' || field.status === 'excluded')) return 'unreviewed'
+  return field.status
+}
+
+export function hasDeletedFieldConflict(conflicts: StateMergeConflict[]): boolean {
+  return conflicts.some((conflict) => conflict.path.endsWith('.__deleted__'))
+}
+
 export function resolveMergedProjectConflicts(
   merged: BackendProject,
   server: BackendProject,
@@ -866,6 +893,10 @@ export function resolveMergedProjectConflicts(
   const out: BackendProject = JSON.parse(JSON.stringify(merged))
   out.revision = Math.max(out.revision, server.revision)
   if (choice === 'keep_local') {
+    if (hasDeletedFieldConflict(conflicts)) {
+      throw new Error('服务端已删除此视野。请先导出本地草稿，或恢复视野后再保存。')
+    }
+    out.fields.forEach((field) => { field.status = normalizeMergedFieldStatus(field) })
     return out
   }
   if (conflicts.length === 0) {
@@ -878,7 +909,13 @@ export function resolveMergedProjectConflicts(
     } else if (parts[0] === 'fields' && parts.length >= 3) {
       const field = out.fields.find((f) => f.id === parts[1])
       if (!field) continue
-      if (parts[2] === 'status') {
+      if (parts[2] === '__status_rois__') {
+        const srvField = server.fields.find((candidate) => candidate.id === parts[1])
+        if (srvField) {
+          field.status = srvField.status
+          field.rois = JSON.parse(JSON.stringify(srvField.rois))
+        }
+      } else if (parts[2] === 'status') {
         field.status = c.serverValue as BackendField['status']
       } else if (parts[2] === 'review_note') {
         field.review_note = c.serverValue as string
@@ -901,5 +938,6 @@ export function resolveMergedProjectConflicts(
       cur[parts[parts.length - 1]] = c.serverValue
     }
   }
+  out.fields.forEach((field) => { field.status = normalizeMergedFieldStatus(field) })
   return out
 }

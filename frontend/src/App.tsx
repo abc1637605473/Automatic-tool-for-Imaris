@@ -29,13 +29,14 @@ import type {
   ResetOptions,
   Theme,
 } from './types'
-import { api } from './api/client'
+import { api, ApiError } from './api/client'
 import {
   applyFieldUndo,
   applySaveResponse,
   reconcileServerState,
   remapUndoStack,
   resolveMergedProjectConflicts,
+  hasDeletedFieldConflict,
   type RoiUndoEntry,
   type StateMergeConflict,
 } from './utils/stateSync'
@@ -211,13 +212,13 @@ export default function App() {
       }
 
       baseProjectRef.current = clone(res.nextBase)
-      const targetState = res.next
+      const targetState = res.conflicts.length ? (projectRef.current ?? res.next) : res.next
       projectRef.current = targetState
       setProject(targetState)
 
       const remapEntries = Object.entries(res.remappedRoiIds)
       const foldedEntries = Object.entries(res.foldedRemoteRoiIds)
-      if (remapEntries.length > 0 || foldedEntries.length > 0) {
+      if (!res.conflicts.length && (remapEntries.length > 0 || foldedEntries.length > 0)) {
         setUndoStack((prev) => remapUndoStack(prev, res.remappedRoiIds, res.foldedRemoteRoiIds))
         const activeRemap = res.remappedRoiIds[activeFieldIdRef.current]
         if (activeRemap) {
@@ -303,10 +304,11 @@ export default function App() {
         clearTimeout(saveTimerRef.current)
         saveTimerRef.current = null
       }
-      if (!projectRef.current || conflictPausedRef.current) return
+      if (conflictPausedRef.current) throw new Error('请先处理并发保存冲突，当前选区草稿已保留。')
+      if (!projectRef.current) return
       if (saveFlightRef.current) {
         await saveFlightRef.current
-        if (dirtyRef.current && !conflictPausedRef.current) return flush()
+        if (conflictPausedRef.current || dirtyRef.current) return flush()
         return
       }
       if (!dirtyRef.current) return
@@ -357,8 +359,7 @@ export default function App() {
             setSaveStatus('error')
             const msg = err instanceof Error ? err.message : String(err)
             if (conflictPausedRef.current) {
-              // Do not let a delayed 409 overwrite an already-shown detailed conflict dialog
-              return
+              throw err
             }
             if (msg.includes('REVISION_CONFLICT')) {
               if (saveTimerRef.current) {
@@ -412,10 +413,10 @@ export default function App() {
                     title: '检测到并发保存冲突（已暂停过期自动保存）',
                     text: `${msg}\n\n已自动读取服务端最新第 ${latestResp.state.revision} 版并保留双方值，可在下方选择合并、采用服务端或重新载入：\n${detailLines.join('\n')}`,
                   })
-                  throw err
                 }
               } catch {
-                // fallback to standard error reporting below if getState fails
+                conflictPausedRef.current = false
+                throw new Error('暂时无法读取服务端版本。本地草稿已保留，请重新同步后再试。')
               }
             }
             throw err
@@ -523,6 +524,20 @@ export default function App() {
         currentVersion: editVersionRef.current,
         force: false,
       })
+      if (action === 'merge_keep_local' && hasDeletedFieldConflict(freshPreview.conflicts)) {
+        setConflictContext({
+          serverState: clone(latestServer),
+          mergedState: clone(freshPreview.next),
+          conflicts: freshPreview.conflicts,
+          remappedRoiIds: freshPreview.remappedRoiIds,
+          foldedRemoteRoiIds: freshPreview.foldedRemoteRoiIds,
+        })
+        setAlertBox({
+          title: '服务端已删除含本地修改的视野',
+          text: '可先导出本地草稿，再采用服务端冲突值或重新载入。',
+        })
+        return
+      }
       const resolved = resolveMergedProjectConflicts(
         freshPreview.next,
         latestServer,
@@ -545,28 +560,44 @@ export default function App() {
       projectRef.current = resolved
       setProject(resolved)
       conflictPausedRef.current = false
-      setConflictContext(null)
-      setAlertBox(null)
       dirtyRef.current = JSON.stringify(resolved) !== JSON.stringify(latestServer)
       editVersionRef.current += 1
       if (dirtyRef.current) {
         try {
           await saveNow()
+          setConflictContext(null)
+          setAlertBox(null)
           showToast(
             action === 'merge_keep_local'
               ? '已合并双方修改并完成保存'
               : '已采用服务端冲突项并保存其余本地修改'
           )
         } catch (e) {
+          conflictPausedRef.current = true
           handleError(e)
         }
       } else {
+        setConflictContext(null)
+        setAlertBox(null)
         setSaveStatus('saved')
         showToast('已同步至服务端最新版本')
       }
     },
     [acceptState, saveNow, showToast, handleError]
   )
+
+  const exportConflictDraft = () => {
+    const local = projectRef.current
+    if (!local) return
+    const url = URL.createObjectURL(new Blob([JSON.stringify(local, null, 2)], { type: 'application/json' }))
+    const download = document.createElement('a')
+    download.href = url
+    download.download = 'moab2-local-draft.json'
+    download.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  const deletedFieldConflict = hasDeletedFieldConflict(conflictContext?.conflicts ?? [])
 
   // Refresh helpers
   const versionCheckedRef = useRef(false)
@@ -666,13 +697,18 @@ export default function App() {
       }
       return s
     } catch (err) {
-      if (runOverride !== undefined && (targetRun || '') === (viewedBatchRef.current || '')) {
+      if (reqSeq !== analysisReqSeqRef.current || (targetRun || '') !== (viewedBatchRef.current || '')) throw err
+      if (runOverride !== undefined) {
         setBatchLoadError(err instanceof Error ? err.message : String(err))
       }
-      pollFailCountRef.current += 1
-      if (pollFailCountRef.current >= 2) {
-        wasOfflineRef.current = true
-        setBackendOffline(true)
+      if (err instanceof TypeError || (err instanceof ApiError && err.status >= 502 && err.status <= 504)) {
+        pollFailCountRef.current += 1
+        if (pollFailCountRef.current >= 2) {
+          wasOfflineRef.current = true
+          setBackendOffline(true)
+        }
+      } else {
+        pollFailCountRef.current = 0
       }
       throw err
     } finally {
@@ -696,6 +732,7 @@ export default function App() {
         await api.preparePreview(fieldId, { signal: ctrl.signal })
         if (ctrl.signal.aborted) return
         await refreshState()
+        if (seq === previewReqSeqRef.current) setPreviewVersion((version) => version + 1)
         pushLog('INFO', `浏览图已准备就绪 (${fieldId})`)
       } catch (e) {
         if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
@@ -1069,8 +1106,12 @@ export default function App() {
   const handleSetFieldStatus = (fieldId: string, status: BackendField['status']) => {
     const f = projectRef.current?.fields.find((x) => x.id === fieldId)
     if (!f) return
-    if ((status === 'empty' || status === 'excluded') && f.rois.some((r) => r.decision === 'keep')) {
-      handleError(new Error('此视野仍有已确认的 ROI 选区，请先删除选区后再标记为“无目标”或“排除”。'))
+    if ((status === 'empty' || status === 'excluded') && f.rois.length > 0) {
+      handleError(new Error('请先处理此视野剩余的 ROI，再标记为“无目标”或“排除”。'))
+      return
+    }
+    if (status !== 'selected' && f.rois.some((roi) => roi.decision === 'keep')) {
+      handleError(new Error('保留已纳入 ROI 的视野必须保持已选区状态。'))
       return
     }
     mutateProject((draft) => {
@@ -1311,9 +1352,12 @@ export default function App() {
     confirm: boolean,
     acknowledgeTemplateDefaults = false
   ) => {
-    mutateProject((draft) => {
-      draft.method = clone(nextMethod)
-    })
+    const currentMethod = projectRef.current?.method
+    if (currentMethod && JSON.stringify(nextMethod) !== JSON.stringify(currentMethod)) {
+      mutateProject((draft) => {
+        draft.method = clone(nextMethod)
+      })
+    }
     await saveNow()
     if (confirm && projectRef.current) {
       const res = await api.confirmMethod(projectRef.current.revision, acknowledgeTemplateDefaults)
@@ -1713,13 +1757,11 @@ export default function App() {
                 </button>
               )}
               <button
-                onClick={() => {
-                  handleResolveConflict('merge_keep_local').catch(handleError)
-                }}
+                onClick={deletedFieldConflict ? exportConflictDraft : () => handleResolveConflict('merge_keep_local').catch(handleError)}
                 className="px-2.5 h-6 rounded text-[11.5px] font-semibold text-white"
                 style={{ background: 'var(--ok)' }}
               >
-                {conflictContext.conflicts.length > 0 ? '采用本地值并保存' : '合并双方修改并保存'}
+                {deletedFieldConflict ? '导出本地草稿' : conflictContext.conflicts.length ? '采用本地值并保存' : '合并双方修改并保存'}
               </button>
             </div>
           </div>
@@ -1811,6 +1853,7 @@ export default function App() {
         <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
           {activeTab === 'select' && (
             <SelectWorkspace
+              shortcutsBlocked={Boolean(commandOpen || drawer || directoryModalOpen || deletePlan || alertBox)}
               fields={fields}
               groups={project.sample_config.groups}
               method={project.method}
@@ -1832,6 +1875,7 @@ export default function App() {
               onSetFieldStatus={handleSetFieldStatus}
               onUpdateFieldNote={handleUpdateFieldNote}
               onSaveSampleManual={handleSaveSampleManual}
+              onSampleSaveError={handleError}
               onRequestDeleteScope={handleRequestDeleteScope}
               onRestoreLastDeleted={handleRestoreLastDeleted}
               globalZ={project.z_policy?.range || [1, 9]}
@@ -1887,6 +1931,7 @@ export default function App() {
               method={project.method}
               methodWarnings={project.method_warnings || []}
               fields={fields}
+              isRunning={Boolean(analysis?.running)}
               onSaveMethod={handleSaveMethod}
               onOpenDrawer={setDrawer}
               onError={handleError}
@@ -2139,13 +2184,11 @@ export default function App() {
                     </button>
                   )}
                   <button
-                    onClick={() => {
-                      handleResolveConflict('merge_keep_local').catch(handleError)
-                    }}
+                    onClick={deletedFieldConflict ? exportConflictDraft : () => handleResolveConflict('merge_keep_local').catch(handleError)}
                     className="px-3.5 h-8 rounded-lg text-[12px] font-medium text-white"
                     style={{ background: 'var(--ok)' }}
                   >
-                    {conflictContext.conflicts.length > 0 ? '采用本地值并保存' : '合并双方修改并保存'}
+                    {deletedFieldConflict ? '导出本地草稿' : conflictContext.conflicts.length ? '采用本地值并保存' : '合并双方修改并保存'}
                   </button>
                 </>
               )}

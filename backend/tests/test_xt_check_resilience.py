@@ -169,9 +169,12 @@ class XtCheckResilienceTests(unittest.TestCase):
             active_ds['val'] = ds
             ops.append(('SetDataSet', len(created_datasets)))
 
+        found = {'surface': _FakeSurface(pieces=1)}
+        current_file = {'name': ''}
+
         def detect(ds, *_args):
             ops.append(('DetectSurfaces', ds is active_ds['val']))
-            return _FakeSurface(pieces=1)
+            return found['surface']
 
         app = types.SimpleNamespace(
             GetVersion=lambda: 'Imaris x64 10.1.0',
@@ -181,6 +184,8 @@ class XtCheckResilienceTests(unittest.TestCase):
             ),
             SetDataSet=set_ds,
             GetDataSet=lambda: active_ds['val'],
+            GetCurrentFileName=lambda: current_file['name'],
+            GetSurpassScene=lambda: None,
             SetSurpassScene=lambda sc: ops.append(('SetSurpassScene', sc.name)),
             GetImageProcessing=lambda: types.SimpleNamespace(DetectSurfaces=detect),
         )
@@ -195,7 +200,18 @@ class XtCheckResilienceTests(unittest.TestCase):
              patch.object(xt_worker, 'Imaris', fake_imaris), \
              patch.object(xt_worker, 'ImarisLib', fake_lib), \
              patch.object(sys, 'argv', ['xt_worker.py', 'xt-check']):
+            current_file['name'] = str(self.tmp / 'real_document.ims')
+            with self.assertRaisesRegex(RuntimeError, 'E_XT_CHECK_ACTIVE_SCENE'):
+                xt_worker.main()
+            self.assertEqual(created_datasets, [])
+            current_file['name'] = ''
             xt_worker.main()
+
+            active_ds['val'] = None
+            found['surface'] = None
+            with self.assertRaisesRegex(RuntimeError, 'E_XT_LICENSE'):
+                xt_worker.main()
+            self.assertEqual(active_ds['val'].voxels[0], [0] * 8)
 
         self.assertEqual(created_datasets[0].voxels[0], [0, 0, 0, 0, 0, 0, 0, 2500])
         self.assertEqual(created_datasets[1].voxels[0], [0] * 8)
@@ -292,7 +308,9 @@ class XtCheckResilienceTests(unittest.TestCase):
         self.assertIn('$imarisWorkDir = Get-ImarisNativePath $imarisWorkspace', text)
         self.assertIn('-WorkingDirectory $imarisWorkDir', text)
         self.assertIn('Get-Process -Name ImarisServerIce', text)
-        self.assertIn('Stop-Process -Force', text)
+        self.assertNotIn('Stop-Process -Force', text)
+        self.assertIn('StartFileTime', text)
+        self.assertIn('DoNotExpandEnvironmentNames', text)
         if os.name == 'nt':
             ps_cmd = (
                 "$e = $null; "

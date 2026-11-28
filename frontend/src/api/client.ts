@@ -40,6 +40,16 @@ function extractErrorMessage(data: unknown): string | null {
   return null
 }
 
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
 export async function request<T>(
   path: string,
   body?: unknown,
@@ -60,10 +70,10 @@ export async function request<T>(
   try {
     data = await res.json()
   } catch {
-    throw new Error(`服务器返回了非 JSON 响应 (${res.status})`)
+    throw new ApiError(`服务器返回了非 JSON 响应 (${res.status})`, res.status)
   }
   if (!res.ok) {
-    throw new Error(extractErrorMessage(data) || `请求失败 (${res.status})`)
+    throw new ApiError(extractErrorMessage(data) || `请求失败 (${res.status})`, res.status)
   }
   return data as T
 }

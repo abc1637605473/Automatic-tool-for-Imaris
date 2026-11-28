@@ -81,19 +81,30 @@ def default_policy():
 def policy():
     p = core.DATA / 'resource_policy.json'
     base = default_policy()
-    saved = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
-    return {**base, **saved}
+    with core.LOCK:
+        try:
+            saved = core.read_project_json(p)
+        except (FileNotFoundError, ValueError):
+            saved = {}
+    return {**base, **(saved if isinstance(saved, dict) else {})}
 
 
 def save_policy(values):
-    p = {**policy(), **values}
-    for k in DEFAULTS:
-        if k == 'cleanup_intermediates':
-            continue
-        if type(p[k]) not in (float, int) or not 0.1 <= p[k] <= 100000:
-            raise ValueError('[E_RESOURCE_LIMIT] 资源限额必须为有效正数：' + k)
-    core.atomic_json(core.DATA / 'resource_policy.json', p)
-    return p
+    if not isinstance(values, dict) or values.keys() - DEFAULTS.keys():
+        raise ValueError('[E_RESOURCE_LIMIT] 资源策略包含未知配置项')
+    with core.LOCK:
+        p = {**policy(), **values}
+        for k in DEFAULTS:
+            if k == 'cleanup_intermediates':
+                valid = type(p[k]) is bool
+            elif k == 'recycle_every_n_fields':
+                valid = type(p[k]) is int and 0 <= p[k] <= 100000
+            else:
+                valid = type(p[k]) in (float, int) and 0.1 <= p[k] <= 100000
+            if not valid:
+                raise ValueError('[E_RESOURCE_LIMIT] 资源配置无效：' + k)
+        core.atomic_json(core.DATA / 'resource_policy.json', p)
+        return p
 
 
 def working_set(pid):
@@ -209,7 +220,7 @@ def sample(full=False):
     record = {
         'at': core.now(),
         'system_disk_free_gb': shutil.disk_usage(_system_drive_root()).free / GB,
-        'output_disk_free_gb': shutil.disk_usage(core.ROOT).free / GB,
+        'output_disk_free_gb': min(shutil.disk_usage(core.ROOT).free, shutil.disk_usage(core.DATA).free) / GB,
         'available_ram_gb': m.available / GB,
         'total_ram_gb': m.total / GB,
         'imaris_ram_gb': 0.0,

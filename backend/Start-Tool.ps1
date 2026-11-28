@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param([int]$Port = 8765, [switch]$NoBrowser)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Tool-Loopback.ps1')
 $roiRoot = $PSScriptRoot
 foreach ($roiRelative in @('runtime\temp','runtime\pip-cache','runtime\registry_backup','logs','data','work','results')) {
     New-Item -ItemType Directory -Path (Join-Path $roiRoot $roiRelative) -Force | Out-Null
@@ -62,9 +63,9 @@ try {
     $roiServerFile = Join-Path $roiRoot 'runtime\server.json'
     $roiRunning = $false
     if (Test-Path -LiteralPath $roiServerFile) {
-        $roiInfo = Get-Content -LiteralPath $roiServerFile -Raw -Encoding UTF8 | ConvertFrom-Json
         try {
-            $roiProbe = Invoke-RestMethod -Uri ($roiInfo.url + 'api/state') -TimeoutSec 2
+            $roiInfo = Get-Content -LiteralPath $roiServerFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $roiProbe = Invoke-ToolLoopback -Port $roiInfo.port -TimeoutSec 2
             if (Test-SameDirectoryPath -Left $roiProbe.root -Right $roiRoot) {
                 $roiRunning = $true
                 $Port = [int]$roiInfo.port
@@ -92,11 +93,14 @@ try {
             Start-Sleep -Milliseconds 250
             if ($roiProcess.HasExited) { throw '本地服务启动后意外退出，请查看 logs\stderr.log 排查原因。' }
             try {
-                $roiProbe = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/state" -TimeoutSec 1
+                $roiProbe = Invoke-ToolLoopback -Port $Port -TimeoutSec 1
                 if (Test-SameDirectoryPath -Left $roiProbe.root -Right $roiRoot) { $roiReady = $true; break }
             } catch { }
         }
-        if (-not $roiReady) { throw '本地服务启动超时或目录校验未通过，请检查本机端口与 logs 日志。' }
+        if (-not $roiReady) {
+            if (-not $roiProcess.HasExited) { $roiProcess.Kill(); $null = $roiProcess.WaitForExit(3000) }
+            throw '本地服务启动超时或目录校验未通过，请检查本机端口与 logs 日志。'
+        }
     }
     $roiUrl = "http://127.0.0.1:$Port/"
     if (-not $NoBrowser) { Start-Process $roiUrl | Out-Null }

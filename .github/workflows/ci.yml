@@ -40,6 +40,9 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
+      - name: Verify checked-in browser bundle
+        run: node scripts/deploy-to-portable.mjs --check
+
   backend:
     name: Backend (Syntax & Unit Tests)
     runs-on: windows-latest
@@ -69,6 +72,15 @@ jobs:
       - name: Verify portable application staging & web SHA-256 contract
         run: |
           python -B -c "import pathlib, tempfile, build_portable; build_portable.stage_application(pathlib.Path(tempfile.mkdtemp()) / 'app')"
+
+      - name: Check PowerShell syntax
+        shell: powershell
+        run: |
+          Get-ChildItem -File -Filter '*.ps1' | ForEach-Object {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count) { throw "$($_.Name): $errors" }
+          }
 
       - name: Run unit tests
         run: python -B -m unittest discover -s tests -v

@@ -227,8 +227,26 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const target = process.env.MOAB2_PORTABLE_WEB ?? defaultWeb
   try {
     const { version } = JSON.parse(readRegular(resolve(studioRoot, 'package.json')).toString('utf8'))
-    deploy(resolve(studioRoot, 'dist'), target, version, bundleNotices())
-    console.log(`Deployed moab2-studio v${version} -> ${resolve(target)}`)
+    const dist = resolve(studioRoot, 'dist')
+    const notices = bundleNotices()
+    if (process.argv.includes('--check')) {
+      const expected = bundleFiles(dist)
+      expected.set(noticeFile, Buffer.from(notices))
+      const meta = JSON.parse(readRegular(resolve(target, buildMeta)).toString('utf8'))
+      if (meta.version !== version || Object.keys(meta.files).length !== expected.size) {
+        throw new Error('Packaged web bundle is out of date. Run npm run deploy.')
+      }
+      for (const [name, contents] of expected) {
+        const hash = createHash('sha256').update(contents).digest('hex')
+        if (meta.files[name] !== hash || !contents.equals(readRegular(resolve(target, name)))) {
+          throw new Error('Packaged web bundle is out of date. Run npm run deploy: ' + name)
+        }
+      }
+      console.log('Packaged web bundle is current.')
+    } else {
+      deploy(dist, target, version, notices)
+      console.log(`Deployed moab2-studio v${version} -> ${resolve(target)}`)
+    }
   } catch (error) {
     console.error(error.message)
     process.exitCode = 1

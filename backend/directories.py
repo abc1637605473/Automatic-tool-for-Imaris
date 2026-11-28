@@ -75,12 +75,16 @@ def pick():
 
 
 def scan(source_id, exclusions_override=None):
+    from analysis_manager import idle_commit, is_busy
+
+    if is_busy():
+        raise ValueError('统计运行中，请在当前批次结束后扫描目录')
     cfg = config()
     source = next((s for s in cfg['sources'] if s['id'] == source_id), None)
     if not source:
         raise ValueError('未设置的数据目录')
     root = Path(source['path']).resolve(strict=True)
-    exclusions = [core.ROOT.resolve()]
+    exclusions = [core.ROOT.resolve(), core.DATA.resolve()]
     w = core.ROOT / 'workspace_config.json'
     if w.exists():
         history = json.loads(w.read_text(encoding='utf-8')).get('historical_results_read_only')
@@ -89,37 +93,50 @@ def scan(source_id, exclusions_override=None):
     if exclusions_override is not None:
         exclusions = list(exclusions_override)
 
-    candidates = []
+    candidates = set()
+    issues = []
+
+    def excluded(path):
+        return any(path == item or item in path.parents for item in exclusions)
+
+    def collect(path):
+        if path.suffix.lower() not in source['formats']:
+            return
+        try:
+            resolved = path.resolve(strict=True)
+            if root not in resolved.parents:
+                raise ValueError('文件链接指向所选目录之外')
+            if resolved.is_file() and not excluded(resolved):
+                candidates.add(resolved)
+        except (OSError, ValueError, RuntimeError) as exc:
+            issues.append({'path': str(path), 'error': str(exc)})
+
     if source['recursive']:
         for folder, dirs, files in os.walk(root, followlinks=False):
-            dirs[:] = [
-                d for d in dirs
-                if not any(
-                    (Path(folder) / d).resolve() == x or x in (Path(folder) / d).resolve().parents
-                    for x in exclusions
-                )
-            ]
-            for f in files:
-                if Path(f).suffix.lower() in source['formats']:
-                    candidates.append(Path(folder) / f)
+            parent = Path(folder)
+            allowed = []
+            for name in dirs:
+                path = parent / name
+                try:
+                    resolved = path.resolve(strict=True)
+                    if resolved == path and not excluded(resolved):
+                        allowed.append(name)
+                except (OSError, RuntimeError) as exc:
+                    issues.append({'path': str(path), 'error': str(exc)})
+            dirs[:] = allowed
+            for name in files:
+                collect(parent / name)
     else:
-        candidates = [
-            p for p in root.iterdir()
-            if p.is_file() and p.suffix.lower() in source['formats']
-        ]
-    candidates = sorted({
-        p.resolve() for p in candidates
-        if not any(p.resolve() == x or x in p.resolve().parents for x in exclusions)
-    })
+        for path in root.iterdir():
+            collect(path)
 
     added = []
-    issues = []
     unchanged = 0
     prepared = []
     deleted_skipped = 0
     initial = core.state()
     deleted = core.deleted_source_keys(initial)
-    for path in candidates:
+    for path in sorted(candidates):
         if core.source_key(path) in deleted:
             deleted_skipped += 1
             continue
@@ -139,7 +156,7 @@ def scan(source_id, exclusions_override=None):
         field['directory_id'] = source_id
         prepared.append(field)
 
-    with core.LOCK:
+    with idle_commit('统计已开始，本次扫描结果未保存'), core.LOCK:
         state = core.state()
         known = {Path(f['path']).resolve() for f in state['fields']}
         deleted = core.deleted_source_keys(state)
@@ -158,8 +175,13 @@ def scan(source_id, exclusions_override=None):
             if subfolder_mode:
                 assigned_group = rel.parts[0] if len(rel.parts) >= 2 else root.name
                 if assigned_group and assigned_group.casefold() not in {g.casefold() for g in cfg_sample['groups']}:
-                    cfg_sample['groups'].append(assigned_group)
-                    state['sample_config'] = sample_registry.validate_config(cfg_sample)
+                    try:
+                        revised = sample_registry.validate_config({**cfg_sample, 'groups': [*cfg_sample['groups'], assigned_group]})
+                    except ValueError as exc:
+                        issues.append({'path': str(resolved_fp), 'error': str(exc)})
+                        continue
+                    cfg_sample = revised
+                    state['sample_config'] = revised
                 elif assigned_group:
                     assigned_group = next(g for g in cfg_sample['groups'] if g.casefold() == assigned_group.casefold())
             sample_registry.initialize(field, state, assigned_group)

@@ -193,6 +193,25 @@ def _reset_idle_scene(app, detach_file=False):
     return None
 
 
+def _xt_check_scene_is_safe(app):
+    current = app.GetCurrentFileName()
+    ds = app.GetDataSet()
+    scene = app.GetSurpassScene()
+    if scene is not None and scene.GetNumberOfChildren() != 0:
+        return False
+    if not current:
+        return ds is None or not all(dimensions(ds))
+    idle_dir = (ROOT / 'runtime' / 'temp').resolve()
+    current_path = Path(current).resolve()
+    return (
+        current_path.parent == idle_dir and current_path.name.startswith('batch_idle_')
+        and current_path.suffix.lower() == '.ims' and current_path.is_file()
+        and ds is not None and dimensions(ds) == [2, 2, 2]
+        and ds.GetSizeC() == ds.GetSizeT() == 1 and str(ds.GetType()) == 'eTypeUInt16'
+        and list(ds.GetDataVolumeAs1DArrayShorts(0, 0)) == [0] * 8
+    )
+
+
 def _norm_vol_unit(unit_text):
     return str(unit_text or '').strip().replace('\u00b3', '^3').replace('\u03bc', '\u00b5')
 
@@ -368,6 +387,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=['inspect', 'xt-check', 'run', 'release', 'quit'])
     parser.add_argument('--manifest')
+    parser.add_argument('--idle-file')
     parser.add_argument('--app-id', type=int, default=0)
     args = parser.parse_args()
     lock = None
@@ -406,39 +426,22 @@ def main():
             return
 
         if args.mode == 'quit':
-            app = None
-            try:
-                app = lib.GetApplication(args.app_id)
-            except Exception:
-                app = None
-            if not app:
-                print(json.dumps({'quit': False, 'reason': 'no_app'}, ensure_ascii=True), flush=True)
-                return
-            try:
-                cur_ds = app.GetDataSet()
-                cur_file = app.GetCurrentFileName() if hasattr(app, 'GetCurrentFileName') else ''
-                already_idle = (
-                    cur_ds is not None
-                    and dimensions(cur_ds) == [2, 2, 2]
-                    and bool(cur_file)
-                    and Path(cur_file).name.startswith('batch_idle_')
-                )
-            except Exception:
-                already_idle = False
-            if not already_idle:
-                try:
-                    _reset_idle_scene(app, detach_file=True)
-                except Exception:
-                    pass
-            try:
-                app.Quit()
-            except Exception:
-                pass
-            print(json.dumps({'quit': True}, ensure_ascii=True), flush=True)
+            app = lib.GetApplication(args.app_id)
+            expected = Path(args.idle_file).resolve() if args.idle_file else None
+            idle_root = (ROOT / 'runtime' / 'temp').resolve()
+            current = app.GetCurrentFileName() if app else ''
+            ds = app.GetDataSet() if app else None
+            if (expected is None or expected.parent != idle_root or not expected.name.startswith('batch_idle_')
+                    or not current or ds is None or dimensions(ds) != [2, 2, 2]
+                    or not os.path.samefile(current, str(expected))):
+                raise ValueError('[E_XT_QUIT_UNSAFE] 当前不是已确认的批次空闲场景，拒绝退出')
+            app.Quit()
             return
 
         app = bind_app(lib, args.app_id)
         if args.mode == 'xt-check':
+            if not _xt_check_scene_is_safe(app):
+                raise RuntimeError('[E_XT_CHECK_ACTIVE_SCENE] 请保存并关闭当前场景，再运行 ImarisXT 建面自检')
             factory = app.GetFactory()
             ds = factory.CreateDataSet()
             ds.Create(Imaris.tType.eTypeUInt16, 2, 2, 2, 1, 1)
@@ -449,11 +452,13 @@ def main():
             ds.SetExtendMinZ(0.0)
             ds.SetExtendMaxZ(2.0)
             ds.SetDataVolumeAs1DArrayShorts([0, 0, 0, 0, 0, 0, 0, 2500], 0, 0)
-            app.SetDataSet(ds)
-            s = app.GetImageProcessing().DetectSurfaces(app.GetDataSet(), [[0, 0, 0, 0, 1, 1, 1, 0]], 0, 0.2, 0, False, 1000.0, '')
-            if s is None:
-                raise RuntimeError('[E_XT_LICENSE] DetectSurfaces 返回空值，请检查本机 ImarisXT 模块授权是否有效')
-            _reset_idle_scene(app)
+            try:
+                app.SetDataSet(ds)
+                s = app.GetImageProcessing().DetectSurfaces(app.GetDataSet(), [[0, 0, 0, 0, 1, 1, 1, 0]], 0, 0.2, 0, False, 1000.0, '')
+                if s is None:
+                    raise RuntimeError('[E_XT_LICENSE] DetectSurfaces 返回空值，请检查本机 ImarisXT 模块授权是否有效')
+            finally:
+                _reset_idle_scene(app)
             print(json.dumps({'xt_ok': True, 'version': app.GetVersion()}, ensure_ascii=True), flush=True)
             return
 

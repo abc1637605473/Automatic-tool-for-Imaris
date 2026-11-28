@@ -329,7 +329,15 @@ export interface BackendAnalysisStatus {
     event?: string
   } | null
   results: BackendAnalysisResultRow[]
-  history: { id: string; status: string; error?: string; custom?: boolean; output_dir?: string }[]
+  history: {
+    id: string
+    status: string
+    error?: string
+    custom?: boolean
+    output_dir?: string
+    volume_aggregation?: string
+    mask_scope?: string
+  }[]
   field_states: BackendFieldState[]
   batch?: {
     fields: BackendFieldState[]

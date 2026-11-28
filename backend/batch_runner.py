@@ -17,6 +17,42 @@ from engine.prepare_run import convert
 from engine.verify_run import verify
 
 
+def frozen_execution_profile(folder, manifest, *, verify_digests=True):
+    """Infer the method of early v0.5 runs from their verified records when the manifest has no tags."""
+    method = manifest.get('method') or {}
+    profile = core.execution_method_profile(method, manifest)
+    if any(method.get(key) or manifest.get(key) for key in profile) or method.get('aggregation_mode'):
+        return profile
+
+    saw_fragment_record = False
+    for path in Path(folder).glob('field_jobs/*/*/field_verified.json'):
+        try:
+            record = json.loads(path.read_text(encoding='utf-8'))
+            child_manifest = path.parent.parent / 'execution_manifest.json'
+            if (record.get('saved_parameters_verified') is not True or record.get('raw_channels_unchanged') is not True
+                    or (verify_digests and record.get('manifest_sha256') != core.sha256(child_manifest))):
+                return profile
+            results = record['results']
+            if not results:
+                return profile
+            for result in results:
+                stages = result['stages']
+                for key in ('cell', 'compartment', 'engulfed', 'total'):
+                    stage = stages[key]
+                    if (stage.get('aggregation') != core.VOLUME_AGGREGATION
+                            or stage.get('mask_scope', core.MASK_SCOPE) != core.MASK_SCOPE
+                            or type(stage.get('objects')) is not int
+                            or stage.get('pieces_before_unify') != stage['objects']):
+                        return profile
+            saw_fragment_record = True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return profile
+    if saw_fragment_record:
+        # The untagged fragment_sum worker used ROI masking in both mask stages.
+        return {'volume_aggregation': core.VOLUME_AGGREGATION, 'mask_scope': core.MASK_SCOPE}
+    return profile
+
+
 def _method_sig_dict(method, manifest=None):
     m = {k: method[k] for k in ('roles', 'smooth_um', 'automatic_threshold', 'background_subtraction', 'split_touching_objects')}
     m.update(core.execution_method_profile(method, manifest, default_legacy=True))
@@ -108,6 +144,7 @@ def existing_field(rows, method, allow_missing_converted=False):
             if repair_status(manifest.parent):
                 continue
             m = json.loads(manifest.read_text(encoding='utf-8'))
+            m = {**m, **frozen_execution_profile(manifest.parent, m)}
             for record_path in manifest.parent.glob('**/field_verified.json'):
                 record = json.loads(record_path.read_text(encoding='utf-8'))
                 old = [x['row'] for x in record['results']]
@@ -166,8 +203,10 @@ def _run_delivery_complete(run_dir, verify_hashes=True, delivery_issue_out=None,
             damaged_deliveries=rep.get('damaged_deliveries'),
         )
         return False
-    if (run_dir / 'excel_publish_pending.json').exists():
-        _record_skip_conflict(delivery_issue_out, run_dir, '[E_EXCEL_PENDING] Excel 导出尚未完成')
+    from completion_recovery import pending_delivery
+    if pending_delivery(run_dir):
+        _record_skip_conflict(delivery_issue_out, run_dir, '[E_DELIVERY_PENDING] Excel 或 IMS 交付尚未完成',
+                              delivery_only=True)
         return False
     batch_file = run_dir / 'batch_state.json'
     fv_file = run_dir / 'final_verified.json'
@@ -328,6 +367,7 @@ def find_completed_paths(project, verify_hashes=True, source_errors=None, confli
         try:
             run_dir = manifest_file.parent
             m = json.loads(manifest_file.read_text(encoding='utf-8'))
+            m = {**m, **frozen_execution_profile(run_dir, m, verify_digests=verify_hashes)}
             snapshot_path = run_dir / 'project_snapshot.json'
             saved = json.loads(snapshot_path.read_text(encoding='utf-8')) if snapshot_path.is_file() else {}
             matching_records = []
@@ -618,7 +658,24 @@ def _close_job_object(hjob):
 
 STALL_TIMEOUT_SEC = 120.0
 STALL_CPU_IDLE_SEC = 60.0
-STALL_HARD_TIMEOUT_SEC = 240.0
+STALL_WITHOUT_CPU_TIMEOUT_SEC = 240.0
+
+
+class _RecyclePaused(RuntimeError):
+    pass
+
+
+def _recycle_or_pause(recycle_session, reason, idle_file=None):
+    try:
+        if idle_file is None:
+            recycle_session(reason=reason)
+        else:
+            recycle_session(reason=reason, idle_file=idle_file)
+    except (RuntimeError, OSError) as exc:
+        raise _RecyclePaused(
+            '[E_BATCH_RECYCLE_PAUSED] 无法安全重启 Imaris，已保留检查点。请保存并关闭当前 Imaris 后继续。'
+            '\n原始原因：%s\n回收失败：%s' % (reason, exc)
+        ) from exc
 
 
 def _live_update(live, live_lock=None, **kw):
@@ -717,7 +774,7 @@ def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None)
                         stop_time = stop_time or now
                     update(parent, state)
                     sampled = now
-                if not stop_time and mode in ('run', 'release') and (now - last_activity >= min(STALL_TIMEOUT_SEC, STALL_HARD_TIMEOUT_SEC) or now - sampled < 0.3):
+                if not stop_time and mode in ('run', 'release') and (now - last_activity >= STALL_TIMEOUT_SEC or now - sampled < 0.3):
                     cur_markers = _job_activity_markers(job)
                     if cur_markers != last_markers:
                         last_markers = cur_markers
@@ -740,8 +797,8 @@ def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None)
                         and zero_cpu_since is not None
                         and (now - zero_cpu_since) >= STALL_CPU_IDLE_SEC
                     )
-                    hard_stalled = idle_sec >= STALL_HARD_TIMEOUT_SEC
-                    if cpu_deadlocked or hard_stalled:
+                    unobservable_stall = cur_cpu is None and idle_sec >= STALL_WITHOUT_CPU_TIMEOUT_SEC
+                    if cpu_deadlocked or unobservable_stall:
                         proc.terminate()
                         try:
                             proc.wait(timeout=5)
@@ -752,7 +809,7 @@ def worker(mode, manifest, parent, state, live, stop_event=None, live_lock=None)
                             except subprocess.TimeoutExpired:
                                 pass
                         raise RuntimeError(
-                            '[E_IMARIS_STALLED] 检测到 Imaris 无响应或发生死锁（连续 %.0f 秒无进展），将自动重启 Imaris 并重试当前视野'
+                            '[E_IMARIS_STALLED] 连续 %.0f 秒没有可确认的进展，已停止当前视野的 XT 工作进程'
                             % idle_sec
                         )
                 if now - started > 7200 or (stop_time and now - stop_time > 90):
@@ -1021,7 +1078,7 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
     path = Path(manifest_path).resolve()
     folder = path.parent
     manifest = json.loads(path.read_text(encoding='utf-8'))
-    exec_profile = core.execution_method_profile(manifest.get('method'), manifest, default_legacy=True)
+    exec_profile = frozen_execution_profile(folder, manifest)
     if exec_profile['volume_aggregation'] != core.VOLUME_AGGREGATION or exec_profile['mask_scope'] != core.MASK_SCOPE:
         raise ValueError(
             '[E_METHOD_MISMATCH] 该批次执行方法（volume_aggregation=%s, mask_scope=%s）与当前版本（%s, %s）不一致，'
@@ -1053,20 +1110,6 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
             state['resources'] = snap
             resources.append_log(folder, snap)
             problems = resources.violations(snap, state['policy'])
-            if item.get('status') != 'complete' and recycle_session is not None and float(snap.get('imaris_ram_gb') or 0.0) > 0.1:
-                pre_reasons = resources.should_recycle(snap, state['policy'], fields_since_recycle)
-                for msg in problems:
-                    if ('内存' in msg) and msg not in pre_reasons:
-                        pre_reasons.append(msg)
-                if pre_reasons:
-                    _live_update(live, live_lock, stage='正在自动重启 Imaris 释放内存（%s）...' % pre_reasons[0])
-                    recycle_session(reason='；'.join(pre_reasons), force_kill=False)
-                    fields_since_recycle = 0
-                    snap = resources.sample(full=True)
-                    state['resources'] = snap
-                    resources.append_log(folder, snap)
-                    _live_update(live, live_lock, resources=snap)
-                    problems = resources.violations(snap, state['policy'])
             if problems:
                 state['resource_stop_reason'] = problems
                 raise RuntimeError('；'.join(problems))
@@ -1254,10 +1297,7 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
                             )
                             update(folder, state, item, 'retrying', error=str(field_exc))
                             if recycle_session is not None:
-                                try:
-                                    recycle_session(reason=str(field_exc), force_kill=True)
-                                except Exception:
-                                    pass
+                                _recycle_or_pause(recycle_session, str(field_exc))
                                 fields_since_recycle = 0
                             _cleanup_retry_scratch(job, state['policy']['cleanup_intermediates'])
                             wait_end = time.monotonic() + max(0.0, float(retry_delay_sec))
@@ -1284,9 +1324,12 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
             if recycle_session is not None and any(it.get('status') != 'complete' for it in state['fields']):
                 post_snap = resources.sample(full=False)
                 rec_reasons = resources.should_recycle(post_snap, state['policy'], fields_since_recycle)
-                if rec_reasons:
+                receipt = job / 'released.json'
+                released = json.loads(receipt.read_text(encoding='utf-8')) if receipt.is_file() else {}
+                idle_file = released.get('detached_to') if released.get('dataset_released') is True else None
+                if rec_reasons and idle_file:
                     _live_update(live, live_lock, stage='已完成 %s，正在自动重启 Imaris 释放内存（%s）...' % (item['image'], rec_reasons[0]))
-                    recycle_session(reason='；'.join(rec_reasons), force_kill=False)
+                    _recycle_or_pause(recycle_session, '；'.join(rec_reasons), idle_file=idle_file)
                     fields_since_recycle = 0
                     after_snap = resources.sample(full=True)
                     state['resources'] = after_snap
@@ -1314,11 +1357,17 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
             }
 
         verification = combine(path, state)
+        from completion_recovery import DELIVERY_PENDING
+        delivery_journal = core.path_for_io(folder / DELIVERY_PENDING)
+        if export_excel:
+            core.atomic_json(delivery_journal, {'manifest_sha256': verification['manifest_sha256']})
         state['status'] = 'exporting'
         update(folder, state)
         if export_excel:
             from excel_delivery import export_workbook
             workbook = export_workbook(folder)
+            verification['workbook'] = str(workbook)
+            core.atomic_json(folder / 'final_verified.json', verification)
             readable = export_readable_ims(
                 folder,
                 state,
@@ -1340,12 +1389,16 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
             core.DATA / 'latest_analysis.json',
             {'run_dir': str(folder), 'manifest': str(path), 'status': 'complete', 'verification': verification},
         )
+        if export_excel:
+            delivery_journal.unlink(missing_ok=True)
         return verification
     except Exception as exc:
-        stopped = _is_stop_requested(folder, stop_event)
+        paused_for_session = isinstance(exc, _RecyclePaused)
+        stopped = paused_for_session or _is_stop_requested(folder, stop_event)
         for item in state['fields']:
             if item['status'] in ('preparing', 'running', 'retrying', 'releasing', 'verifying'):
-                item.update(status='stopped' if stopped else 'failed', error=str(exc))
+                error = item.get('last_retry_error', str(exc)) if paused_for_session else str(exc)
+                item.update(status='stopped' if stopped else 'failed', error=error)
         state['status'] = 'stopped' if stopped else 'failed'
         state['keep_awake_active'] = False
         state['error'] = str(exc)
@@ -1354,6 +1407,8 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
             core.DATA / 'latest_analysis.json',
             {'run_dir': str(folder), 'manifest': str(path), 'status': state['status'], 'error': str(exc)},
         )
+        if paused_for_session:
+            return {'complete': False, 'paused': True, 'error': str(exc)}
         raise
     finally:
         _set_keep_awake(False)

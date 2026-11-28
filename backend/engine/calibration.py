@@ -196,7 +196,11 @@ def ensure_managed_imaris(allow_existing_if_matching=True, require_window=True):
 
 
 def _run_xt_check_once():
-    pid, cfg = ensure_managed_imaris(allow_existing_if_matching=True, require_window=False)
+    from analysis_manager import ensure_native_session
+
+    ensure_native_session(None)
+    session = json.loads((ROOT / 'runtime' / 'native_session.json').read_text(encoding='utf-8'))
+    pid, cfg = session['pid'], local_env.load_config(persist=False)
     res = subprocess.run(
         [cfg['python37'], '-B', '-X', 'utf8', str(ROOT / 'engine/xt_worker.py'), 'xt-check'],
         cwd=str(ROOT),
@@ -217,6 +221,8 @@ def run_xt_check():
             pid, cfg, res = _run_xt_check_once()
             out = res.stdout.decode('utf-8', 'replace').strip()
     if res.returncode:
+        if 'E_XT_CHECK_ACTIVE_SCENE' in out:
+            raise RuntimeError('[E_XT_CHECK_ACTIVE_SCENE] 请保存并关闭当前场景，再运行 ImarisXT 建面自检')
         record = {'xt_ok': False, 'python37': cfg['python37'], 'imaris_install': cfg['imaris_install'], 'error': out, 'checked_at': core.now()}
         core.atomic_json(ROOT / 'runtime' / 'xt_check.json', record)
         raise RuntimeError('ImarisXT 模块验证失败（请确认许可证包含 ImarisXT 且当前版本为 10.1）：\n' + out)

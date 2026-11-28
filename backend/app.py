@@ -32,6 +32,8 @@ IMARIS_POOL = ThreadPoolExecutor(max_workers=1)
 POOL = IO_POOL  # backwards-compatible alias
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+PREVIEW_JOBS_LOCK = threading.Lock()
+PREVIEW_JOBS = {}
 MAX_JOBS_RETAINED = 200
 _CONSOLE_HANDLER_REF = None
 
@@ -62,7 +64,7 @@ def requires_idle(message, lock=False):
         def wrapper(*args, **kwargs):
             if lock:
                 with analysis_manager.LOCK:
-                    if analysis_manager.LIVE.get('running') or analysis_manager.LIVE.get('starting'):
+                    if analysis_manager.busy_locked():
                         raise ValueError(message)
                     return fn(*args, **kwargs)
             if analysis_manager.is_busy():
@@ -415,21 +417,37 @@ def _post_add(_handler, obj):
 def _post_prepare(_handler, obj):
     fid = obj['id']
 
-    def prepare():
-        field = next((f for f in core.state()['fields'] if f['id'] == fid), None)
-        if field is None:
-            raise ValueError('[E_FIELD_NOT_FOUND] 未找到指定视野，可能已被移除')
-        updates = core.prepare_preview(field)
-        with core.LOCK:
-            s = core.state()
-            target = next((f for f in s['fields'] if f['id'] == fid), None)
-            if target is None:
-                raise ValueError('[E_FIELD_NOT_FOUND] 视野在预览生成期间已被移除')
-            target.update(updates)
-            core.commit(s)
-        return {'field': fid}
+    if not isinstance(fid, str) or not fid:
+        raise ValueError('缺少有效的视野编号')
 
-    return job_submit(prepare)
+    def prepare():
+        try:
+            if analysis_manager.is_busy():
+                raise ValueError('统计运行中，暂缓生成新的浏览图')
+            field = next((f for f in core.state()['fields'] if f['id'] == fid), None)
+            if field is None:
+                raise ValueError('[E_FIELD_NOT_FOUND] 未找到指定视野，可能已被移除')
+            keys = ('path', 'source_sha256', 'source_size', 'source_mtime_ns')
+            identity = tuple(field.get(key) for key in keys)
+            updates = core.prepare_preview(field)
+            with analysis_manager.idle_commit('统计已开始，预览状态暂未保存'), core.LOCK:
+                s = core.state()
+                target = next((f for f in s['fields'] if f['id'] == fid), None)
+                if target is None:
+                    raise ValueError('[E_FIELD_NOT_FOUND] 视野在预览生成期间已被移除')
+                if tuple(target.get(key) for key in keys) != identity:
+                    raise ValueError('[E_SOURCE_CHANGED] 原图登记已变化，请重新生成浏览图')
+                target.update(updates)
+                core.commit(s)
+            return {'field': fid}
+        finally:
+            with PREVIEW_JOBS_LOCK:
+                PREVIEW_JOBS.pop(fid, None)
+
+    with PREVIEW_JOBS_LOCK:
+        if fid not in PREVIEW_JOBS:
+            PREVIEW_JOBS[fid] = job_submit(prepare)
+        return PREVIEW_JOBS[fid]
 
 
 @post_route('/api/save')
@@ -447,6 +465,7 @@ def _post_save(_handler, obj):
                     cur_m.pop(k, None)
                 if inc_m != cur_m or obj.get('z_policy', cur.get('z_policy')) != cur.get('z_policy'):
                     raise ValueError('统计运行中，分析方案与全局 Z 范围已锁定；您可以继续调整单个视野 ROI，修改将在下一批次生效')
+                obj = {**obj, 'method': cur['method']}
             saved = sample_registry.decorate(core.commit(core.apply_edits(core.state(), obj)))
     resp = {'state': saved}
     if is_running:
@@ -510,7 +529,7 @@ def _post_env_pick_imaris(_handler, _obj):
 @post_route('/api/environment/xt-check')
 @requires_idle('统计运行中，请先停止后再自检')
 def _post_env_xt_check(_handler, _obj):
-    return job_submit(calibration.run_xt_check, pool='imaris')
+    return job_submit(lambda: analysis_manager.run_exclusive_xt_check(calibration.run_xt_check), pool='imaris')
 
 
 @post_route('/api/environment/restore-registry')

@@ -1,6 +1,8 @@
 ﻿[CmdletBinding()]
-param([switch]$ConfigureOnly, [switch]$NewInstance)
+param([switch]$ConfigureOnly, [switch]$NewInstance, [switch]$ManagedJson)
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
 try { Get-ChildItem -LiteralPath $PSScriptRoot -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.ps1', '.cmd') } | Unblock-File -ErrorAction SilentlyContinue } catch { }
 $imarisWorkspace = $PSScriptRoot
 $pyModern = Join-Path $imarisWorkspace 'runtime\python313\python.exe'
@@ -51,7 +53,7 @@ $imarisSettings = $imarisPathSettings + $imarisMemorySettings
 function Read-ImarisRegBackupItem($setting) {
     if (Test-Path -LiteralPath $setting.Key) {
         $imarisKey = Get-Item -LiteralPath $setting.Key
-        $val = $imarisKey.GetValue($setting.Name, $null)
+        $val = $imarisKey.GetValue($setting.Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
         $kind = if ($null -ne $val) { $imarisKey.GetValueKind($setting.Name).ToString() } else { 'Missing' }
     } else {
         $val = $null
@@ -70,43 +72,48 @@ if ((-not (Test-Path -LiteralPath $imarisBackup)) -and (Test-Path -LiteralPath $
     New-Item -ItemType Directory -Path (Split-Path -Path $imarisBackup -Parent) -Force | Out-Null
     Copy-Item -LiteralPath $legacyBackup -Destination $imarisBackup -Force
 }
-if (Test-Path -LiteralPath $imarisBackup) {
-    $rawExisting = Get-Content -LiteralPath $imarisBackup -Raw -Encoding UTF8 | ConvertFrom-Json
-    $existingItems = [System.Collections.ArrayList]@($rawExisting)
-    $knownKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($it in $existingItems) {
-        $null = $knownKeys.Add("$($it.Key)|$($it.Name)")
+function Test-ImarisToolPath([string]$Value) {
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    try { $full = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Value)).TrimEnd('\\','/') }
+    catch { return $false }
+    foreach ($base in @($imarisWorkspace, $imarisLocal.native_alias)) {
+        if (-not $base) { continue }
+        $prefix = ([string]$base).TrimEnd('\\','/')
+        if ($full.Equals($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+            $full.StartsWith($prefix + '\\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
     }
-    $backupUpdated = $false
-    foreach ($s in $imarisSettings) {
-        $sig = "$($s.Key)|$($s.Name)"
-        if (-not $knownKeys.Contains($sig)) {
-            $null = $existingItems.Add((Read-ImarisRegBackupItem $s))
-            $null = $knownKeys.Add($sig)
-            $backupUpdated = $true
-        }
-    }
-    if ($backupUpdated) {
-        New-Item -ItemType Directory -Path (Split-Path -Path $imarisBackup -Parent) -Force | Out-Null
-        @($existingItems) | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $imarisBackup -Encoding UTF8
-    }
+    return $false
 }
-else {
-    $toolControlledValues = @($imarisPathSettings | ForEach-Object { [string]$_.Value })
-    $imarisPathPrev = foreach ($s in $imarisPathSettings) { Read-ImarisRegBackupItem $s }
-    $alreadyControlled = $false
-    foreach ($p in $imarisPathPrev) {
-        if ($p.Value -and ($toolControlledValues -contains [string]$p.Value -or ([string]$p.Value).StartsWith($imarisWorkspace, [StringComparison]::OrdinalIgnoreCase))) {
-            $alreadyControlled = $true
-        }
+$backupExists = Test-Path -LiteralPath $imarisBackup
+$existingItems = if ($backupExists) { @(Get-Content -LiteralPath $imarisBackup -Raw -Encoding UTF8 | ConvertFrom-Json) } else { @() }
+$knownKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($it in $existingItems) {
+    if (-not $it -or -not $it.Key -or -not $it.Name) { throw '[E_IMARIS_BACKUP] 原始注册表备份无效，已停止改写设置。' }
+    $null = $knownKeys.Add("$($it.Key)|$($it.Name)")
+}
+$backupUpdated = $false
+foreach ($s in $imarisSettings) {
+    $sig = "$($s.Key)|$($s.Name)"
+    if ($knownKeys.Contains($sig)) { continue }
+    $item = Read-ImarisRegBackupItem $s
+    if ($s -in $imarisPathSettings -and (Test-ImarisToolPath ([string]$item.Value))) {
+        Write-Warning "无法确定 $($s.Name) 的原始缓存路径，已保留现有备份记录。"
+        continue
     }
-    $backupList = if ($alreadyControlled) {
-        foreach ($s in $imarisMemorySettings) { Read-ImarisRegBackupItem $s }
-    } else {
-        foreach ($s in $imarisSettings) { Read-ImarisRegBackupItem $s }
-    }
+    $existingItems = @($existingItems) + $item
+    $null = $knownKeys.Add($sig)
+    $backupUpdated = $true
+}
+if ($backupUpdated) {
     New-Item -ItemType Directory -Path (Split-Path -Path $imarisBackup -Parent) -Force | Out-Null
-    @($backupList) | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $imarisBackup -Encoding UTF8
+    $pending = $imarisBackup + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($pending, (ConvertTo-Json -InputObject @($existingItems) -Depth 5), [Text.UTF8Encoding]::new($false))
+        if ($backupExists) { [IO.File]::Replace($pending, $imarisBackup, $null) }
+        else { [IO.File]::Move($pending, $imarisBackup) }
+    } finally {
+        if ([IO.File]::Exists($pending)) { [IO.File]::Delete($pending) }
+    }
 }
 foreach ($imarisFolder in @($imarisLocal.temp, $imarisLocal.pip_cache, $imarisLocal.results,
                            $imarisLocal.imaris_data_cache, $imarisLocal.imaris_arena_cache)) {
@@ -137,13 +144,6 @@ try {
     $env:TMP = $env:TEMP
     $env:PIP_CACHE_DIR = $imarisLocal.pip_cache
     $env:PATH = $imarisLocal.imaris_install + ';' + $env:PATH
-    if ((-not $NewInstance) -and (-not (Get-Process -Name Imaris -ErrorAction SilentlyContinue))) {
-        $staleIce = Get-Process -Name ImarisServerIce -ErrorAction SilentlyContinue
-        if ($staleIce) {
-            $staleIce | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 300
-        }
-    }
     if (-not (Get-Process -Name ImarisServerIce -ErrorAction SilentlyContinue)) {
         $iceExe = Join-Path $imarisLocal.imaris_install 'ImarisServerIce.exe'
         if (Test-Path -LiteralPath $iceExe) {
@@ -152,7 +152,8 @@ try {
     }
     $imarisExe = Join-Path $imarisLocal.imaris_install 'Imaris.exe'
     $imarisProcess = Start-Process -FilePath $imarisExe -WorkingDirectory $imarisWorkDir -WindowStyle Normal -PassThru
-    [pscustomobject]@{ ProcessId = $imarisProcess.Id; Workspace = $imarisWorkspace; Temp = $env:TEMP; DataCache = $imarisLocal.imaris_data_cache; ImarisInstall = $imarisLocal.imaris_install }
+    $info = [pscustomobject]@{ ProcessId = $imarisProcess.Id; StartFileTime = $imarisProcess.StartTime.ToUniversalTime().ToFileTimeUtc(); Workspace = $imarisWorkspace; Temp = $env:TEMP; DataCache = $imarisLocal.imaris_data_cache; ImarisInstall = $imarisLocal.imaris_install }
+    if ($ManagedJson) { $info | ConvertTo-Json -Compress } else { $info }
 }
 finally {
     foreach ($imarisVariable in $imarisOldEnvironment.Keys) {

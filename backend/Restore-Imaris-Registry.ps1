@@ -1,6 +1,8 @@
 ﻿[CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
 try { Get-ChildItem -LiteralPath $PSScriptRoot -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.ps1', '.cmd') } | Unblock-File -ErrorAction SilentlyContinue } catch { }
 $imarisWorkspace = $PSScriptRoot
 $imarisBackup = Join-Path $imarisWorkspace 'runtime\registry_backup\imaris_registry_before.json'

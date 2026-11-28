@@ -1,13 +1,18 @@
 # MOAB2 ROI Studio
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v0.5.0-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v0.5.1-green.svg)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%2B%20Imaris%2010.1-lightgrey.svg)](#%E8%BF%90%E8%A1%8C%E7%8E%AF%E5%A2%83%E8%A6%81%E6%B1%82--prerequisites)
 [![Python](https://img.shields.io/badge/Python-3.13%20%2F%203.7-3776AB.svg)](#%E8%BF%90%E8%A1%8C%E7%8E%AF%E5%A2%83%E8%A6%81%E6%B1%82--prerequisites)
 [![Frontend](https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript-61DAFB.svg)](#%E8%BF%90%E8%A1%8C%E7%8E%AF%E5%A2%83%E8%A6%81%E6%B1%82--prerequisites)
 
 > **3D 共聚焦显微图像 ROI 选区与 Imaris 10.1 串联掩膜自动化定量工作台**  
 > *3D Confocal ROI Selection & Chained-Mask Imaris 10.1 Surface Quantification Workbench*
+
+> [!IMPORTANT]
+> **v0.5.1 已移除 Imaris「Edit → Unify」按钮定位、屏幕校准和自动点击。** 分析直接通过 ImarisXT 读取各 Surface 碎片的 `Volume` 并求和（`fragment_sum`），使用 NumPy 在 ROI 内处理掩膜。安装后只需配置 Imaris 10.1 并通过 XT 自检。
+>
+> **v0.5.1 removes the Imaris Edit → Unify button locator, screen calibration, and simulated clicks.** ImarisXT reads each Surface fragment’s volume and sums the values. NumPy applies masks within each ROI.
 
 ---
 
@@ -54,7 +59,7 @@
 ## 核心特性 / Key Features
 
 - **科研数据可信闭环 / Verifiable Scientific Pipeline**：直接驱动 Imaris 10.1 原生建面内核锁定定量口径，并在每个视野保存后从输出 `.ims`（HDF5）独立回读核验原始通道体素完整性、ROI 边界、阈值、平滑参数与 Surface 体积；支持源图 SHA-256 指纹防错配。
-- **免校准纯接口全自动执行 / Calibration-Free ImarisXT Execution**：全面移除 `Edit / Unify` 屏幕坐标校准与模拟鼠标点击，所有建面（`fragment_sum` 碎片体积汇总）与 ROI 局部掩膜（`NumPy` 切片向量化）均通过原生 ImarisXT 接口完成，不受分辨率、DPI 缩放、锁屏或窗口遮挡影响；支持 `MOAB2_DATA_DIR` 外置数据目录与旧版工程无损迁移。
+- **免校准纯接口全自动执行 / Calibration-Free ImarisXT Execution**：全面移除 `Edit / Unify` 屏幕坐标校准与模拟鼠标点击，所有建面（`fragment_sum` 碎片体积汇总）与 ROI 局部掩膜（`NumPy` 切片向量化）均通过原生 ImarisXT 接口完成，无需定位按钮，也无需核对显示分辨率、DPI 缩放或窗口焦点；支持 `MOAB2_DATA_DIR` 外置数据目录与旧版工程无损迁移。
 - **并发与断电自愈 / Concurrency & Crash Resilience**：前端三路合并与操作级撤销保护，防止多标签页覆盖选区；后端原子 JSON 写入、`history/` 损坏自动回滚、按视野检查点断点续跑、磁盘/内存防爆保护及防休眠机制。
 - **安全本地服务 / Local-Only Security**：HTTP 服务严格绑定 `127.0.0.1`，具备 `Host`/`Origin`/CSP 校验与路径穿越拦截；不向外部上传任何科研图像或实验数据。
 
@@ -106,7 +111,7 @@ moab2-roi-tool/
 1. 若 **Releases** 已提供便携包，下载对应版本的 `MOAB2_ROI_Tool_v*_Portable_*.zip`，并将 `Get-FileHash -Algorithm SHA256 压缩包路径` 的结果与同版本发布的校验值核对。仅提供源码时，使用下方的源码运行步骤。
 2. **解压前**右键 `.zip` → **属性** → 勾选底部的 **“解除锁定 (Unblock)”** → 确定后解压至非系统盘英文短路径（例如 `D:\MOAB2_ROI_Tool`）。
 3. 双击 **`启动选区工具.cmd`**，浏览器自动打开工作台。
-4. 进入 **“统计”** 页面，依次完成 **① Imaris 10.1 目录识别 → ② ImarisXT 通信自检** 即可开始分析（`v0.5.0` 起已移除屏幕校准步骤）。
+4. 进入 **“统计”** 页面，依次完成 **① Imaris 10.1 目录识别 → ② ImarisXT 通信自检** 即可开始分析（`v0.5.0` 起已移除屏幕校准步骤）。自检需要空闲场景，如已打开其他文档，请先保存并关闭该文档。
 
 详细日常操作指引见 [backend/README.md](backend/README.md)。
 

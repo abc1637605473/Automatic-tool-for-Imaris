@@ -487,6 +487,8 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
             {(analysis?.history || []).map((h) => (
               <option key={h.id} value={h.id}>
                 {h.id} · {BATCH_STATUS_NAMES[h.status] || h.status}
+                {h.volume_aggregation === 'fragment_sum' ? ' · 碎片求和' : h.volume_aggregation === 'unify' ? ' · 原生 Unify' : ''}
+                {h.mask_scope === 'roi' ? ' · ROI 掩膜' : h.mask_scope === 'full_frame' ? ' · 全图掩膜' : ''}
               </option>
             ))}
           </select>

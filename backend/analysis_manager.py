@@ -1,10 +1,12 @@
 """Connect the editor to a single native Imaris worker with saved-file verification."""
 import copy
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import json
 import os
 import subprocess
+import tempfile
 import threading
 import time
 from ctypes import wintypes
@@ -170,7 +172,8 @@ def _inspect_run_status(directory):
 
 def _history_entry_for_dir(run_id_key, directory, extra=None):
     directory = Path(directory)
-    files = ('execution_manifest.json', 'batch_state.json', 'final_verified.json', 'repair_state.json', 'excel_publish_pending.json')
+    files = ('execution_manifest.json', 'batch_state.json', 'final_verified.json', 'repair_state.json',
+             'excel_publish_pending.json', 'delivery_publish_pending.json', 'excel_export_path.json')
     sig = tuple(_file_stat_sig(directory / name) for name in files)
     extra_sig = tuple(sorted((extra or {}).items()))
     cache_key = (str(directory.resolve()), run_id_key, extra_sig)
@@ -181,6 +184,10 @@ def _history_entry_for_dir(run_id_key, directory, extra=None):
 
     st_val, inspect_err = _inspect_run_status(directory)
     entry = {'id': run_id_key, 'status': st_val}
+    manifest, _ = _read_json_safe(directory / 'execution_manifest.json', expect_dict=True)
+    if manifest and isinstance(manifest.get('method'), dict):
+        from batch_runner import frozen_execution_profile
+        entry.update(frozen_execution_profile(directory, manifest, verify_digests=False))
     rep = repair_status(directory)
     if rep:
         entry.update(rep)
@@ -197,10 +204,32 @@ def _history_entry_for_dir(run_id_key, directory, extra=None):
     return entry
 
 
+def busy_locked():
+    return bool(LIVE.get('running') or LIVE.get('starting') or LIVE.get('xt_check'))
+
+
 def is_busy():
-    """Return True while a batch run is starting or actively running."""
     with LOCK:
-        return bool(LIVE.get('running') or LIVE.get('starting'))
+        return busy_locked()
+
+
+@contextmanager
+def idle_commit(message):
+    # Commit guards take the batch lock before the project lock.
+    with LOCK:
+        if busy_locked():
+            raise ValueError(message)
+        yield
+
+
+def run_exclusive_xt_check(check):
+    with idle_commit('统计运行中，请先停止后再自检'):
+        LIVE['xt_check'] = True
+    try:
+        return check()
+    finally:
+        with LOCK:
+            LIVE.pop('xt_check', None)
 
 
 def set_live(**kw):
@@ -245,6 +274,18 @@ def load_latest():
     return data
 
 
+def frozen_snapshot_signature(snapshot, manifest_path, include_global_z=True):
+    from batch_runner import frozen_execution_profile
+
+    path = Path(manifest_path)
+    manifest, error = _read_json_safe(path, expect_dict=True)
+    if error:
+        return None
+    profile = frozen_execution_profile(path.parent, manifest)
+    return selection_signature({**snapshot, 'method': {**snapshot['method'], **profile}},
+                               include_global_z=include_global_z)
+
+
 def manifest_matches_eligible(project, manifest_path, allow_skipped=True):
     """Older frozen jobs must not bypass a newly introduced sample hold."""
     import sample_registry
@@ -275,7 +316,8 @@ def manifest_matches_eligible(project, manifest_path, allow_skipped=True):
     if err or not isinstance(manifest.get('approved'), list):
         return False
     if isinstance(manifest.get('method'), dict) or 'volume_aggregation' in manifest or 'mask_scope' in manifest:
-        if core.execution_method_profile(manifest.get('method'), manifest, default_legacy=True) != core.execution_method_profile(project.get('method'), project, default_legacy=True):
+        from batch_runner import frozen_execution_profile
+        if frozen_execution_profile(Path(manifest_path).parent, manifest) != core.execution_method_profile(project.get('method'), project):
             return False
     try:
         keys = [r['key'] for r in manifest['approved']]
@@ -475,8 +517,10 @@ def repair_status(folder):
             return {'status': 'needs_repair', 'error': '[E_REPAIR_STATE] 修复状态文件损坏：%s' % err}
         data.setdefault('status', 'needs_repair')
         return data
-    if (folder / 'excel_publish_pending.json').exists():
-        return {'status': 'needs_repair', 'error': '[E_EXCEL_PENDING] Excel 导出未完成，需要修复'}
+    from completion_recovery import pending_delivery
+    if pending_delivery(folder):
+        return {'status': 'needs_repair', 'error': '[E_DELIVERY_PENDING] Excel 或 IMS 交付未完成，可继续交付',
+                'repairable': True, 'delivery_only': True}
     return {}
 
 
@@ -735,49 +779,80 @@ def ensure_native_session(manifest):
     p = ROOT / 'runtime/native_session.json'
     if len(windows) > 1:
         raise ValueError('[E_MULTI_IMARIS] 检测到多个 Imaris 窗口，请保留本工具实例后重试')
-    old = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
+    old, read_error = _read_json_safe(p, expect_dict=True)
+    if p.exists() and read_error:
+        raise ValueError('[E_IMARIS_OWNER] 受管 Imaris 会话记录无法读取，请关闭 Imaris 后检查记录：' + read_error)
+    old = old or {}
     ensure_alias(allow_fallback=True)
     cfg = local_env.load_config(persist=True)
     local_env.check_xt_python(cfg)
     if not local_env.is_valid_imaris_install(cfg.get('imaris_install')):
         raise ValueError('[E_IMARIS_PATH] 未找到有效的 Imaris 10.1 安装目录，请先在统计页面设置 Imaris 路径')
     launched_fresh = False
-    if not windows:
-        try:
-            proc = subprocess.run(
-                ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'Start-Imaris-Local.ps1')],
-                cwd=ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=60,
-            )
-        except subprocess.TimeoutExpired:
-            raise RuntimeError('[E_IMARIS_START_TIMEOUT] 启动受管 Imaris 超时（超过 60 秒），请检查系统权限或 Imaris 路径')
+    owned_pid = old.get('pid')
+    owned_creation = old.get('creation_filetime')
+    has_owner = type(owned_pid) is int and owned_pid > 0 and type(owned_creation) is int and owned_creation > 0
+    actual_creation = _process_creation_filetime(owned_pid) if has_owner else 0
+    if not windows and actual_creation is None:
+        raise RuntimeError('[E_IMARIS_OWNER] 无法确认上次启动的 Imaris 是否已退出，暂缓启动新实例')
+    if not windows and (not has_owner or actual_creation != owned_creation):
+        # A GUI child can inherit the PowerShell stdout pipe and hold it open until it exits.
+        scratch = ROOT / 'runtime' / 'temp'
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=scratch) as launch_log:
+            try:
+                proc = subprocess.run(
+                    ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'Start-Imaris-Local.ps1'), '-ManagedJson'],
+                    cwd=ROOT, stdout=launch_log, stderr=subprocess.STDOUT, timeout=60,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError('[E_IMARIS_START_TIMEOUT] 启动受管 Imaris 超时（超过 60 秒），请检查系统权限或 Imaris 路径') from exc
+            launch_log.seek(0)
+            output = launch_log.read().decode('utf-8', 'replace')
         if proc.returncode:
-            raise RuntimeError(proc.stdout.decode('utf-8', 'replace'))
+            raise RuntimeError(output)
+        try:
+            launch = json.loads(output.strip().splitlines()[-1])
+            owned_pid = int(launch['ProcessId'])
+            owned_creation = int(launch['StartFileTime'])
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            raise RuntimeError('[E_IMARIS_OWNER] 无法确认启动的 Imaris 进程身份') from exc
+        if owned_pid <= 0 or owned_creation <= 0 or _process_creation_filetime(owned_pid) != owned_creation:
+            raise RuntimeError('[E_IMARIS_OWNER] 无法核实启动的 Imaris 进程身份')
+        old = {'pid': owned_pid, 'creation_filetime': owned_creation, 'status': 'starting', 'started_at': core.now()}
+        core.atomic_json(p, old)
         launched_fresh = True
+    if not windows:
         for _ in range(80):
             windows = native_windows()
             if windows:
                 break
             time.sleep(0.25)
         time.sleep(1.0)
-    elif old.get('pid') != windows[0]['pid']:
-        raise ValueError('[E_UNMANAGED_IMARIS] 当前 Imaris 不是本工具管理的实例，请保存并关闭后由本工具重新启动')
     if not windows:
         raise RuntimeError('[E_WIN_NOT_READY] Imaris 主窗口未就绪')
+    if (len(windows) != 1 or type(owned_pid) is not int or windows[0]['pid'] != owned_pid
+            or type(owned_creation) is not int or owned_creation <= 0
+            or _process_creation_filetime(owned_pid) != owned_creation):
+        raise ValueError('[E_UNMANAGED_IMARIS] 无法证明当前 Imaris 由本工具启动，请保存并关闭后由工具启动')
     ready = False
+    probe_deadline = time.monotonic() + 45
     for _ in range(15):
+        remaining = probe_deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
             probe = subprocess.run(
                 [cfg['python37'], '-B', '-X', 'utf8', str(ROOT / 'engine/xt_worker.py'), 'inspect'],
                 cwd=ROOT,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=25,
+                timeout=min(10, remaining),
             )
             try:
-                ready = probe.returncode == 0 and any(x['app_id'] == 0 for x in json.loads(probe.stdout))
+                apps = json.loads(probe.stdout)
+                ready = probe.returncode == 0 and isinstance(apps, list) and any(
+                    isinstance(app, dict) and app.get('app_id') == 0 for app in apps)
             except (ValueError, TypeError):
                 ready = False
         except subprocess.TimeoutExpired:
@@ -791,10 +866,12 @@ def ensure_native_session(manifest):
         time.sleep(1.5)
     session_data = dict(old) if isinstance(old, dict) else {}
     session_data.update(
-        pid=windows[0]['pid'],
+        pid=owned_pid,
+        creation_filetime=owned_creation,
         hwnd=windows[0]['hwnd'],
         client_size=windows[0]['client_size'],
         aggregation_mode='fragment_sum',
+        status='ready',
         verified_at=core.now(),
     )
     core.atomic_json(p, session_data)
@@ -822,86 +899,71 @@ def _pid_alive(pid):
         return False
 
 
-def recycle_native_session(reason='', force_kill=False):
-    """Gracefully quit (or force-kill when hung) the managed Imaris instance to reclaim RAM and clear stalls."""
+def _process_creation_filetime(pid):
+    """Return creation FILETIME, zero for an absent PID, or None if its identity is unreadable."""
+    if not pid or os.name != 'nt':
+        return None
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return 0 if ctypes.get_last_error() == 87 else None
+    try:
+        exit_code = wintypes.DWORD()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return None
+        if exit_code.value != 259:
+            return 0
+        created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                      ctypes.byref(system), ctypes.byref(user)):
+            return None
+        return (created.dwHighDateTime << 32) | created.dwLowDateTime
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def recycle_native_session(reason='', force_kill=False, idle_file=None):
     session_path = ROOT / 'runtime' / 'native_session.json'
     old, _ = _read_json_safe(session_path, expect_dict=True)
-    tracked_pid = old.get('pid') if isinstance(old, dict) and type(old.get('pid')) is int and old.get('pid') > 0 else None
-    try:
-        windows = native_windows()
-    except Exception:
-        windows = []
-    if not tracked_pid and len(windows) == 1:
-        tracked_pid = windows[0]['pid']
-    cfg = local_env.load_config(persist=False)
-    py37 = cfg.get('python37')
-    still_alive = _pid_alive(tracked_pid) if tracked_pid else bool(windows)
-    if not force_kill and still_alive and py37 and Path(str(py37)).is_file():
+    old = old or {}
+    pid = old.get('pid')
+    expected = old.get('creation_filetime')
+    if type(pid) is not int or type(expected) is not int or pid <= 0 or expected <= 0:
+        raise RuntimeError('[E_IMARIS_OWNER] 无法证明 Imaris 进程归属，已保留当前会话')
+    actual = _process_creation_filetime(pid)
+    if actual is None:
+        raise RuntimeError('[E_IMARIS_OWNER] 无法确认 Imaris 进程状态，已保留当前会话')
+    if actual == expected:
+        if force_kill or not idle_file:
+            raise RuntimeError('[E_IMARIS_RECYCLE_UNSAFE] Imaris 仍在使用当前场景，已保留检查点并暂停')
+        cfg = local_env.load_config(persist=False)
         try:
             subprocess.run(
-                [py37, '-B', '-X', 'utf8', str(ROOT / 'engine/xt_worker.py'), 'quit', '--app-id', '0'],
-                cwd=ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=25,
+                [cfg['python37'], '-B', '-X', 'utf8', str(ROOT / 'engine/xt_worker.py'),
+                 'quit', '--app-id', '0', '--idle-file', str(idle_file)],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=25,
             )
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            if tracked_pid:
-                still_alive = _pid_alive(tracked_pid)
-            else:
-                try:
-                    still_alive = bool(native_windows())
-                except Exception:
-                    still_alive = False
-            if not still_alive:
+            actual = _process_creation_filetime(pid)
+            if actual is not None and actual != expected:
                 break
             time.sleep(0.3)
-    if tracked_pid and (_pid_alive(tracked_pid) or force_kill):
-        if os.name == 'nt':
-            try:
-                subprocess.run(
-                    ['taskkill', '/PID', str(tracked_pid), '/T', '/F'],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=15,
-                )
-            except Exception:
-                pass
-            deadline = time.monotonic() + 8.0
-            while time.monotonic() < deadline and _pid_alive(tracked_pid):
-                time.sleep(0.25)
-    if os.name == 'nt':
-        try:
-            subprocess.run(
-                [
-                    'powershell.exe',
-                    '-NoProfile',
-                    '-Command',
-                    'if (-not (Get-Process -Name Imaris -ErrorAction SilentlyContinue)) { Get-Process -Name ImarisServerIce -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }',
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=10,
-            )
-        except Exception:
-            pass
-    idle_dir = ROOT / 'runtime' / 'temp'
-    if idle_dir.is_dir():
-        for idle_file in idle_dir.glob('batch_idle_*.ims'):
-            try:
-                idle_file.unlink(missing_ok=True)
-            except OSError:
-                pass
-    if isinstance(old, dict):
-        updated = dict(old)
-        updated.pop('pid', None)
-        updated.pop('hwnd', None)
-        core.atomic_json(session_path, updated)
-    time.sleep(1.0)
-    return {'recycled': True, 'reason': str(reason), 'force_kill': bool(force_kill)}
+        if actual is None or actual == expected:
+            raise RuntimeError('[E_IMARIS_RECYCLE_TIMEOUT] 未确认受管 Imaris 已退出，已保留当前会话')
+    for name in ('pid', 'hwnd', 'creation_filetime', 'status', 'started_at'):
+        old.pop(name, None)
+    core.atomic_json(session_path, old)
+    return {'recycled': True, 'reason': str(reason)}
 
 
 def prepare_field_repair(folder, damaged_fields):
@@ -986,13 +1048,15 @@ def _verify_resumed_sources(current, manifest_path):
 def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=False, run_id=None):
     global THREAD
     with LOCK:
-        if LIVE.get('running') or LIVE.get('starting'):
+        if LIVE.get('xt_check'):
+            raise ValueError('ImarisXT 正在自检，请完成后再开始跑批')
+        if busy_locked():
             return {'already_running': True}
         STOP_EVENT.clear()
         LIVE['starting'] = True
+    try:
         with core.LOCK:
             current = copy.deepcopy(core.state())
-    try:
         latest = load_latest()
         routed_manifest = None
         if repair:
@@ -1018,6 +1082,17 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
                 target_dir = Path(latest['run_dir']).resolve()
             if not (target_dir / 'execution_manifest.json').is_file():
                 raise ValueError('[E_REPAIR_TARGET_MISMATCH] 修复目标目录缺少执行清单：%s' % target_dir)
+            from completion_recovery import ensure_complete, pending_delivery
+            if pending_delivery(target_dir):
+                manifest_path = target_dir / 'execution_manifest.json'
+                recovered, delivered, linked = ensure_complete(
+                    {'run_dir': str(target_dir), 'manifest': str(manifest_path)},
+                    repair_delivery=True, recover_excel_pending=True,
+                )
+                _invalidate_history_cache()
+                return {'reused_complete': True, 'recovered_statistics': recovered,
+                        'recovered_delivery': delivered, 'existing_linked_files': linked,
+                        'path': str(target_dir)}
             if target_dir.name == 'batch':
                 register_custom_run(target_dir)
             st_val, _ = _inspect_run_status(target_dir)
@@ -1034,7 +1109,7 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
             allow_skip_match = False if (output_dir or target_dir.name == 'batch') else True
             if (
                 not snap_obj
-                or selection_signature(current, include_global_z=False) != selection_signature(snap_obj, include_global_z=False)
+                or selection_signature(current, include_global_z=False) != frozen_snapshot_signature(snap_obj, latest['manifest'], include_global_z=False)
                 or not manifest_matches_eligible(current, latest['manifest'], allow_skipped=allow_skip_match)
             ):
                 raise ValueError('[E_REPAIR_TARGET_MISMATCH] 待修复批次与当前选区或方法方案不一致，无法直接修复')
@@ -1054,7 +1129,7 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
                 }
                 snapshot = existing_batch / 'project_snapshot.json'
                 snap_obj, _ = _read_json_safe(snapshot, expect_dict=True) if snapshot.exists() else (None, 'missing')
-                if not snap_obj or selection_signature(current) != selection_signature(snap_obj) or not manifest_matches_eligible(current, latest['manifest'], allow_skipped=False):
+                if not snap_obj or selection_signature(current) != frozen_snapshot_signature(snap_obj, latest['manifest']) or not manifest_matches_eligible(current, latest['manifest'], allow_skipped=False):
                     raise ValueError('指定的输出目录已有不同选区的批次记录，请更换新的空目录或恢复对应选区后再继续')
             else:
                 latest = None
@@ -1070,7 +1145,7 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
             inc_gz = not repair
             if (
                 snap_obj
-                and selection_signature(current, include_global_z=inc_gz) == selection_signature(snap_obj, include_global_z=inc_gz)
+                and selection_signature(current, include_global_z=inc_gz) == frozen_snapshot_signature(snap_obj, latest['manifest'], include_global_z=inc_gz)
                 and manifest_matches_eligible(current, latest.get('manifest'), allow_skipped=allow_skip_match)
             ):
                 import sample_registry
@@ -1138,7 +1213,7 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
             inc_gz_resume = not repair
             if (
                 snap_obj
-                and selection_signature(current, include_global_z=inc_gz_resume) == selection_signature(snap_obj, include_global_z=inc_gz_resume)
+                and selection_signature(current, include_global_z=inc_gz_resume) == frozen_snapshot_signature(snap_obj, latest['manifest'], include_global_z=inc_gz_resume)
                 and manifest_matches_eligible(current, latest.get('manifest'), allow_skipped=allow_skip_resume)
             ):
                 resume_latest = True
@@ -1216,7 +1291,9 @@ def start(skip_completed=True, output_dir=None, continue_on_error=True, repair=F
                     live_lock=LOCK,
                     recycle_session=recycle_native_session,
                 )
-                if isinstance(outcome, dict) and outcome.get('partial_failed'):
+                if isinstance(outcome, dict) and outcome.get('paused'):
+                    final_live = {'running': False, 'run_dir': '', 'stage': 'Imaris 会话已暂停，可从检查点继续', 'error': outcome['error']}
+                elif isinstance(outcome, dict) and outcome.get('partial_failed'):
                     final_live = {'running': False, 'run_dir': '', 'stage': '部分视野已完成并保留检查点，存在失败视野可重试', 'error': outcome.get('error')}
                 else:
                     final_live = {'running': False, 'run_dir': '', 'stage': '批量完成并通过核验、已导出 Excel'}

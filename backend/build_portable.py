@@ -28,7 +28,7 @@ APP_FILES = (
     "completion_recovery.py", "core.py", "directories.py", "excel_delivery.py",
     "field_registry.py", "maintenance.py", "resources.py", "sample_registry.py",
     "version.py", "Restore-Imaris-Registry.ps1", "Run-Local.ps1",
-    "Select-Folder.ps1", "Start-Imaris-Local.ps1", "Start-Tool.ps1", "Stop-Tool.ps1",
+    "Select-Folder.ps1", "Start-Imaris-Local.ps1", "Start-Tool.ps1", "Stop-Tool.ps1", "Tool-Loopback.ps1",
     "启动选区工具.cmd", "停止选区工具.cmd", "恢复Imaris默认缓存设置.cmd",
     "engine/calibration.py", "engine/convert_cli.py", "engine/inspect_ims.py",
     "engine/local_env.py", "engine/native_paths.py",

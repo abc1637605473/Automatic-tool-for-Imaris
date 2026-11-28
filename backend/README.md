@@ -1,5 +1,7 @@
 # MOAB2 选区与统计工作台（实验室便携版 v0.5）
 
+> **v0.5.1 免 Unify 按钮定位。** 已移除「Edit → Unify」的屏幕坐标校准与自动点击。建面和体积读取通过 ImarisXT 执行，使用 `fragment_sum` 汇总各 Surface 碎片体积，并用 NumPy 处理 ROI 内掩膜。
+
 本版本专为课题组同事电脑分发设计，**自带便携版 Python 3.13 与 Python 3.7 运行时（含 NumPy ROI 掩膜加速）及纯 Python Excel 导出，且自 v0.5 起免除屏幕按钮校准**，无需单独配置 Python 或 Node 环境。
 
 ## 运行前提与安全放行说明（首次解压必看）

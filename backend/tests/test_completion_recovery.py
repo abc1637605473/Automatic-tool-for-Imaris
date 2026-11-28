@@ -184,6 +184,55 @@ class CompletedRunTests(unittest.TestCase):
         self.assertFalse(destination.samefile(self.final))
         self.assertEqual(destination.read_bytes(), self.final.read_bytes())
 
+    def test_excel_journal_exposes_repair_for_historical_selection(self):
+        core.atomic_json(self.folder / 'excel_publish_pending.json', {'workbook': 'mock-delivery'})
+        self.assertTrue(analysis_manager.repair_status(self.folder)['delivery_only'])
+        self.assertTrue(analysis_manager.repair_status(self.folder)['repairable'])
+        with patch.object(core, 'state', return_value={'method': {'confirmed': False}, 'fields': []}), \
+             patch('completion_recovery.ensure_complete', autospec=True, return_value=(False, True, [])) as repair:
+            result = analysis_manager.start(repair=True, run_id=self.folder.name)
+        self.assertTrue(result['recovered_delivery'])
+        repair.assert_called_once_with(
+            {'run_dir': str(self.folder), 'manifest': str(self.manifest)},
+            repair_delivery=True, recover_excel_pending=True,
+        )
+        self.assertFalse(analysis_manager.LIVE.get('starting'))
+
+    def test_ims_failure_after_excel_recovery_retains_delivery_repair(self):
+        import completion_recovery
+
+        state_path = self.folder / 'batch_state.json'
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        state['status'] = 'exporting'
+        self.write(state_path, state)
+        excel_journal = self.folder / 'excel_publish_pending.json'
+        self.write(excel_journal, {'workbook': 'interrupted'})
+        self.write(self.aggregate, self.statistics)
+        args = {'manifest': str(self.manifest), 'run_dir': str(self.folder)}
+
+        def publish_workbook(_folder):
+            excel_journal.unlink()
+            return self.data / 'delivery.xlsx'
+
+        with patch('completion_recovery._delivery', return_value=(False, [])), \
+             patch('excel_delivery.export_workbook', side_effect=publish_workbook) as excel, \
+             patch('batch_runner.export_readable_ims',
+                   side_effect=[OSError('IMS destination unavailable'), {'files': [str(self.final)]}]):
+            with self.assertRaisesRegex(OSError, 'IMS destination unavailable'):
+                completion_recovery.ensure_complete(args, repair_delivery=True, recover_excel_pending=True)
+            self.assertFalse(excel_journal.exists())
+            journal = self.folder / completion_recovery.DELIVERY_PENDING
+            self.assertTrue(journal.is_file())
+            self.assertTrue(analysis_manager.repair_status(self.folder)['delivery_only'])
+            # Also cover v0.5.0, which could leave an Excel path with no delivery journal.
+            journal.unlink()
+            self.assertTrue(analysis_manager.repair_status(self.folder)['repairable'])
+            completion_recovery.ensure_complete(args, repair_delivery=True, recover_excel_pending=True)
+            excel.assert_called_once()
+            self.assertFalse(journal.exists())
+            self.assertEqual(json.loads(state_path.read_text(encoding='utf-8'))['status'], 'complete')
+            self.assertEqual(analysis_manager.repair_status(self.folder), {})
+
     def test_missing_workbook_is_published_from_staging_only(self):
         out = self.data / 'delivery'
         target = out / 'deliver.xlsx'
