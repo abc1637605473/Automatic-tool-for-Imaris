@@ -106,6 +106,8 @@ export interface BackendMethod {
   automatic_threshold: boolean
   background_subtraction: boolean
   split_touching_objects: boolean
+  volume_aggregation?: string
+  mask_scope?: string
   interpretation?: string
 }
 

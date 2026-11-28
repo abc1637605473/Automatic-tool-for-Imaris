@@ -266,6 +266,13 @@ class PortableAndND2Tests(unittest.TestCase):
         self.assertEqual(list(masked_u8), [10, 0, 30, 0, 50, 0])
         masked_u16 = xt_worker._apply_mask_slice([100, 200, 300, 400, 500, 600], mv_z, 'eTypeUInt16')
         self.assertEqual(list(masked_u16), [100, 0, 300, 0, 500, 0])
+        high_bits = [32767, -32768, -1, -1]  # UInt16 32767, 32768, 65535, 65535 on the Ice wire.
+        keep = bytes([1, 1, 1, 0])
+        self.assertEqual(xt_worker._apply_mask_slice(high_bits, keep, 'eTypeUInt16'),
+                         [32767, -32768, -1, 0])
+        with patch.object(xt_worker, 'np', None):
+            self.assertEqual(xt_worker._apply_mask_slice(high_bits, keep, 'eTypeUInt16'),
+                             [32767, -32768, -1, 0])
 
         # Verify ROI-scoped GetMask box & sub-volume coordinates (ROI [2, 3, 2, 3, 1, 2] in 4x4x3 volume)
         sub_calls = []

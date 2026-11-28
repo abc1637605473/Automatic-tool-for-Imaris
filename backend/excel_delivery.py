@@ -488,7 +488,8 @@ def _build_workbook_pure(run_dir: Path, output: Path, report_path: Path) -> dict
     # 4. 参数与质控
     qc["A1"] = "参数与质控"
     qc["A1"].font = title_font
-    m = payload.get("method") or manifest.get("method") or {}
+    m = payload.get("method") or exec_manifest.get("method") or manifest.get("method") or {}
+    vol_agg, mask_scope, vol_agg_label, mask_scope_label = core.execution_method_labels(m, exec_manifest, verified)
     roles = m.get("roles") or {}
     project_name = str(manifest.get("project_name") or snapshot.get("project_name") or "").strip()
     target_role = roles.get("target") or {}
@@ -521,6 +522,8 @@ def _build_workbook_pure(run_dir: Path, output: Path, report_path: Path) -> dict
         ["体积加权比", "有效 ROI 的 engulfed_um3 合计 ÷ total_um3 合计 × 100"],
         ["数据边界", "仅使用 results.json 中 verified=true 的已核验原生 ROI 体积；本模块不读取图像、不运行分割"],
         ["原生坐标映射", "X/Y/Z 主坐标列为源图 1-based 闭区间（与 ROI_results.csv 一致）；Imaris原生Z起始/结束列与 Z映射状态 记录 Imaris 实际建面层号，可双向找回同一 ROI"],
+        ["体积聚合方式", vol_agg_label],
+        ["掩膜范围", mask_scope_label],
     ]
     qc.append([])
     for r_i, pair in enumerate(method_rows, start=3):
@@ -581,6 +584,8 @@ def _build_workbook_pure(run_dir: Path, output: Path, report_path: Path) -> dict
         "outputPath": str(output),
         "verifiedRoiCount": len(roi_records),
         "statisticalUnit": statistical_unit,
+        "volumeAggregation": vol_agg,
+        "maskScope": mask_scope,
         **({"fileSummary": files_summary} if file_mode else {"mouseCount": len(mouse_groups)}),
         "fieldCount": verified_field_count,
         "pendingDraftCount": sum(1 for f in snapshot_fields for x in (f.get("rois") or []) if str(x.get("decision") or "").lower() == "pending"),

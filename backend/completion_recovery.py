@@ -194,7 +194,7 @@ def _verify_record_against_ims(final_path, record, manifest_obj):
     except Exception as exc:
         raise ValueError('[E_RECOVERY_IMS_SURFACE_MISMATCH] 无法读取主 IMS Surface 元数据：%s' % exc) from exc
     by = {s['name']: s for s in surfaces}
-    ch_names = verify_run._read_channel_names(final_path)
+    ch_names, ch_shapes = verify_run._read_channel_layout(final_path)
 
     roi_indices = {}
     per_path_counts = {}
@@ -203,6 +203,11 @@ def _verify_record_against_ims(final_path, record, manifest_obj):
         idx_val = per_path_counts.get(p_key, 0)
         roi_indices[m_row['key']] = idx_val
         per_path_counts[p_key] = idx_val + 1
+
+    m_obj = (manifest_obj or {}).get('method') if isinstance(manifest_obj, dict) else None
+    m_obj = m_obj if isinstance(m_obj, dict) else {}
+    expected_agg = m_obj.get('volume_aggregation') or m_obj.get('aggregation_mode') or ((manifest_obj or {}).get('volume_aggregation') if isinstance(manifest_obj, dict) else None)
+    expected_scope = m_obj.get('mask_scope') or ((manifest_obj or {}).get('mask_scope') if isinstance(manifest_obj, dict) else None)
 
     for r in results_list:
         row = r.get('row') or {}
@@ -243,9 +248,10 @@ def _verify_record_against_ims(final_path, record, manifest_obj):
                 spec = spec_by_stage[stage]
                 if st.get('source_channel') != spec['source_channel'] or s.get('source_channel_1based') != spec['source_channel']:
                     raise ValueError('[E_RECOVERY_IMS_SURFACE_MISMATCH] 主 IMS Surface 通道与冻结契约不一致：' + name)
-                if spec['mask_name'] and spec['source_channel'] in ch_names:
-                    if ch_names[spec['source_channel']] != spec['mask_name']:
-                        raise ValueError('[E_RECOVERY_IMS_SURFACE_MISMATCH] 主 IMS 掩膜通道名称异常：' + name)
+                size_xyz = row.get('size_xyz') or (row.get('native_metadata') or {}).get('size_xyz')
+                if not isinstance(size_xyz, (list, tuple)) or len(size_xyz) != 3:
+                    raise ValueError('[E_VERIFY_MASK_CHANNEL] 核验记录缺少有效图像尺寸 size_xyz：' + name)
+                verify_run._verify_mask_channel(spec, ch_names, ch_shapes, size_xyz)
                 if (
                     not _number(st.get('threshold'))
                     or not math.isclose(float(st['threshold']), spec['threshold'], rel_tol=0.0, abs_tol=1e-8)
@@ -260,6 +266,19 @@ def _verify_record_against_ims(final_path, record, manifest_obj):
                     raise ValueError('[E_RECOVERY_IMS_SURFACE_MISMATCH] 主 IMS Surface 平滑参数与冻结方案不一致：' + name)
             if 'objects' in st and (not isinstance(s.get('objects'), int) or s['objects'] < 0 or s['objects'] != st.get('objects')):
                 raise ValueError('[E_RECOVERY_IMS_SURFACE_MISMATCH] 主 IMS Surface 对象数与核验记录不一致：' + name)
+            if expected_agg == core.VOLUME_AGGREGATION:
+                st_agg = st.get('aggregation')
+                if st_agg is not None and st_agg != core.VOLUME_AGGREGATION:
+                    raise ValueError('[E_RECOVERY_METHOD_MISMATCH] 主 IMS 阶段体积聚合方式与执行清单不一致：' + name)
+                pieces = st.get('pieces_before_unify')
+                if isinstance(pieces, int) and isinstance(s.get('objects'), int) and pieces != s['objects']:
+                    raise ValueError('[E_RECOVERY_METHOD_MISMATCH] 主 IMS 碎片求和模式对象数与建面碎片数不一致（疑似旧 Unify 结果）：' + name)
+                if st_agg is None and isinstance(pieces, int):
+                    raise ValueError('[E_RECOVERY_METHOD_MISMATCH] 主 IMS 阶段缺少 fragment_sum 聚合标记（疑似旧 Unify 结果）：' + name)
+            elif expected_agg is not None and st.get('aggregation') not in (None, expected_agg):
+                raise ValueError('[E_RECOVERY_METHOD_MISMATCH] 主 IMS 阶段体积聚合方式与执行清单不一致：' + name)
+            if expected_scope is not None and st.get('mask_scope') not in (None, expected_scope):
+                raise ValueError('[E_RECOVERY_METHOD_MISMATCH] 主 IMS 阶段掩膜范围与执行清单不一致：' + name)
             if not math.isclose(float(s.get('saved_volume_sum', -1)), float(st['volume_um3']), rel_tol=1e-6, abs_tol=1e-6):
                 raise ValueError('[E_RECOVERY_IMS_SURFACE_MISMATCH] 主 IMS HDF5 真实体积与核验 JSON 不一致：' + name)
 
@@ -558,7 +577,21 @@ def _valid_excel_delivery(folder, target, report, results=None, check_run_copy=T
         if snapshot_ref and 'coordinate_system' in snapshot_ref:
             if str(qc_map.get('ROI坐标系') or '') != str(snapshot_ref.get('coordinate_system') or ''):
                 return False
-        m_ref = results_ref.get('method') or manifest_ref.get('method')
+        m_ref = results_ref.get('method') or exec_manifest.get('method') or manifest_ref.get('method')
+        exp_agg, exp_scope, exp_agg_label, exp_scope_label = core.execution_method_labels(m_ref, exec_manifest or manifest_ref, verified_results)
+        has_explicit_exec_method = bool(
+            (isinstance(m_ref, dict) and ('volume_aggregation' in m_ref or 'mask_scope' in m_ref))
+            or 'volume_aggregation' in exec_manifest
+            or 'mask_scope' in exec_manifest
+        )
+        if (has_explicit_exec_method or 'volumeAggregation' in rep) and rep.get('volumeAggregation') != exp_agg:
+            return False
+        if (has_explicit_exec_method or 'maskScope' in rep) and rep.get('maskScope') != exp_scope:
+            return False
+        if (has_explicit_exec_method or '体积聚合方式' in qc_map) and str(qc_map.get('体积聚合方式') or '') != exp_agg_label:
+            return False
+        if (has_explicit_exec_method or '掩膜范围' in qc_map) and str(qc_map.get('掩膜范围') or '') != exp_scope_label:
+            return False
         if isinstance(m_ref, dict):
             roles_ref = m_ref.get('roles') or {}
             for role_key, default_prot in (('target', 'MOAB2'), ('cell', 'IBA1'), ('compartment', 'CD68')):

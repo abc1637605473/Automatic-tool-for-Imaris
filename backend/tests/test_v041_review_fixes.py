@@ -729,6 +729,35 @@ class V041ReviewFixesTests(unittest.TestCase):
             'manifest_sha256': core.sha256(manifest_path), 'final_ims': str(final), 'results': res_list,
         })
 
+        level0 = 'DataSet/ResolutionLevel 0/TimePoint 0'
+        with patch.object(verify_run, 'read_surfaces', return_value=surfaces):
+            with self.assertRaisesRegex(ValueError, 'E_VERIFY_MASK_CHANNEL.*5'):
+                verify_run.verify(manifest_path, update_latest=False)
+            with h5py.File(final, 'r+') as f:
+                derived = (
+                    'MR_ROI001_CD68_in_cell', 'MR_ROI001_target_in_compartment',
+                    'MR_ROI002_CD68_in_cell', 'MR_ROI002_target_in_compartment',
+                )
+                for index, name in enumerate(derived, start=4):
+                    f.create_group(f'DataSetInfo/Channel {index}').attrs['Name'] = name
+                    f.create_dataset(f'{level0}/Channel {index}/Data', shape=(8, 16, 16), dtype='u2')
+            with h5py.File(final, 'r+') as f:
+                f['DataSetInfo/Channel 5'].attrs['Name'] = 'wrong mask'
+            with self.assertRaisesRegex(ValueError, 'E_VERIFY_MASK_CHANNEL.*6'):
+                verify_run.verify(manifest_path, update_latest=False)
+            with h5py.File(final, 'r+') as f:
+                f['DataSetInfo/Channel 5'].attrs['Name'] = derived[1]
+                del f[f'{level0}/Channel 5/Data']
+            with self.assertRaisesRegex(ValueError, 'E_VERIFY_MASK_CHANNEL.*6'):
+                verify_run.verify(manifest_path, update_latest=False)
+            with h5py.File(final, 'r+') as f:
+                f.create_dataset(f'{level0}/Channel 5/Data', shape=(3, 16, 16), dtype='u2')
+            with self.assertRaisesRegex(ValueError, 'E_VERIFY_MASK_CHANNEL.*6'):
+                verify_run.verify(manifest_path, update_latest=False)
+            with h5py.File(final, 'r+') as f:
+                del f[f'{level0}/Channel 5/Data']
+                f.create_dataset(f'{level0}/Channel 5/Data', shape=(8, 16, 16), dtype='u2')
+
         sha_calls = []
         orig_sha = core.sha256
 
@@ -742,6 +771,14 @@ class V041ReviewFixesTests(unittest.TestCase):
         self.assertTrue(out['complete'])
         # Only 1 sha256 on src.ims across 2 ROIs!
         self.assertEqual(sha_calls.count(src.resolve()), 1)
+        record = json.loads((field_dir / 'field_verified.json').read_text(encoding='utf-8'))
+        manifest_obj = json.loads(manifest_path.read_text(encoding='utf-8'))
+        with patch('engine.inspect_ims.read_surfaces', return_value=surfaces):
+            completion_recovery._verify_record_against_ims(final, record, manifest_obj)
+            with h5py.File(final, 'r+') as f:
+                del f[f'{level0}/Channel 5/Data']
+            with self.assertRaisesRegex(ValueError, 'E_VERIFY_MASK_CHANNEL.*6'):
+                completion_recovery._verify_record_against_ims(final, record, manifest_obj)
 
         # Mutate 1 voxel in middle Z slice (Z=2) and ensure slice comparison catches it
         with h5py.File(final, 'r+') as f:

@@ -131,6 +131,67 @@ def atomic_json(path, value):
 
 
 TEMPLATE_DEFAULT_THRESHOLDS = {'target': 1481, 'cell': 1200, 'compartment': 1881}
+VOLUME_AGGREGATION = 'fragment_sum'
+MASK_SCOPE = 'roi'
+LEGACY_VOLUME_AGGREGATION = 'unify'
+LEGACY_MASK_SCOPE = 'full_frame'
+VOLUME_AGGREGATION_LABELS = {
+    'fragment_sum': 'fragment_sum（碎片体积直接求和）',
+    'unify': 'unify（Unify 合并单一对象）',
+}
+MASK_SCOPE_LABELS = {
+    'roi': 'roi（ROI 局部掩膜）',
+    'full_frame': 'full_frame（全图掩膜）',
+}
+
+
+def execution_method_profile(method, manifest=None, *, default_legacy=True):
+    """Resolve canonical volume aggregation and mask scope for signature and compatibility checks."""
+    m = method if isinstance(method, dict) else {}
+    man = manifest if isinstance(manifest, dict) else {}
+    agg = m.get('volume_aggregation') or m.get('aggregation_mode') or man.get('volume_aggregation')
+    scope = m.get('mask_scope') or man.get('mask_scope')
+    if not agg:
+        agg = LEGACY_VOLUME_AGGREGATION if default_legacy else VOLUME_AGGREGATION
+    if not scope:
+        scope = LEGACY_MASK_SCOPE if default_legacy else MASK_SCOPE
+    return {'volume_aggregation': str(agg).strip(), 'mask_scope': str(scope).strip()}
+
+
+def execution_method_labels(method, manifest=None, results=None):
+    """Resolve (volume_aggregation, mask_scope, agg_label, scope_label) for reporting and audit."""
+    m = method if isinstance(method, dict) else {}
+    man = manifest if isinstance(manifest, dict) else {}
+    agg = m.get('volume_aggregation') or m.get('aggregation_mode') or man.get('volume_aggregation')
+    scope = m.get('mask_scope') or man.get('mask_scope')
+    if (not agg or not scope) and results:
+        for entry in results:
+            if not isinstance(entry, dict):
+                continue
+            stages = entry.get('stages')
+            if not isinstance(stages, dict):
+                continue
+            for st in stages.values():
+                if not isinstance(st, dict):
+                    continue
+                if not agg and st.get('aggregation'):
+                    agg = str(st['aggregation']).strip()
+                if not scope and st.get('mask_scope'):
+                    scope = str(st['mask_scope']).strip()
+            if agg and scope:
+                break
+    if not agg:
+        agg = LEGACY_VOLUME_AGGREGATION
+    if not scope:
+        scope = MASK_SCOPE if agg == VOLUME_AGGREGATION else LEGACY_MASK_SCOPE
+    agg = str(agg).strip()
+    scope = str(scope).strip()
+    return (
+        agg,
+        scope,
+        VOLUME_AGGREGATION_LABELS.get(agg, agg),
+        MASK_SCOPE_LABELS.get(scope, scope),
+    )
 
 
 def is_template_default_thresholds(method):
@@ -195,6 +256,8 @@ def default_state():
                        'selection_rule': '', 'parameter_note': '',
                        'automatic_threshold': False, 'background_subtraction': False,
                        'split_touching_objects': False,
+                       'volume_aggregation': VOLUME_AGGREGATION,
+                       'mask_scope': MASK_SCOPE,
                        'interpretation': '串联掩膜、平滑和重新建面的吞噬相关体积分数'}}
 
 
@@ -663,8 +726,16 @@ def validate_method(m, fields):
     for flag in ('automatic_threshold', 'background_subtraction', 'split_touching_objects'):
         if m.get(flag) is not False:
             raise ValueError('本版固定关闭自动阈值、背景扣除和 Split touching Objects')
+    vol_agg = m.get('volume_aggregation')
+    if vol_agg is not None and vol_agg != VOLUME_AGGREGATION:
+        raise ValueError('本版固定使用碎片体积求和（fragment_sum），不支持：%r' % (vol_agg,))
+    scope = m.get('mask_scope')
+    if scope is not None and scope != MASK_SCOPE:
+        raise ValueError('本版固定使用 ROI 局部掩膜（roi），不支持：%r' % (scope,))
     cleaned = copy.deepcopy(m)
     cleaned.pop('is_template_defaults', None)
+    cleaned['volume_aggregation'] = VOLUME_AGGREGATION
+    cleaned['mask_scope'] = MASK_SCOPE
     return cleaned
 
 
@@ -677,6 +748,8 @@ def apply_edits(s, payload):
     m = validate_method(payload['method'], s['fields'])
     prev_m = copy.deepcopy(s['method'])
     prev_m.pop('is_template_defaults', None)
+    prev_m.setdefault('volume_aggregation', VOLUME_AGGREGATION)
+    prev_m.setdefault('mask_scope', MASK_SCOPE)
     m.setdefault('template_defaults_acknowledged', False)
     prev_m.setdefault('template_defaults_acknowledged', False)
     if m != prev_m:
@@ -946,12 +1019,15 @@ def freeze(skip_paths=None, output_dir=None, project_snapshot=None):
         if output_dir:
             from engine.output_route import reserve
             out = reserve(output_dir, s['fields'])
+        s['method'] = validate_method(s['method'], s['fields'])
         snapshot = copy.deepcopy(s)
         project_name = infer_project_name(s)
         digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
         manifest = {'schema': 'manual-roi-imaris-handoff-v1', 'created_at': now(), 'coordinate_system': COORDINATES,
                     'project_name': project_name, 'organization_mode': org_mode,
                     'statistical_unit': sample_registry.reporting_unit(kept),
+                    'volume_aggregation': s['method']['volume_aggregation'],
+                    'mask_scope': s['method']['mask_scope'],
                     'execution_status': 'not_submitted_to_imaris', 'snapshot_sha256': digest,
                     'method': s['method'], 'z_policy': s.get('z_policy'), 'approved': kept,
                     'skipped_completed': skipped_completed,

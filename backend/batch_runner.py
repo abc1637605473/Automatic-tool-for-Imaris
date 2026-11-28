@@ -17,14 +17,52 @@ from engine.prepare_run import convert
 from engine.verify_run import verify
 
 
-def signature(rows,method):
-    m={k:method[k] for k in ('roles','smooth_um','automatic_threshold','background_subtraction','split_touching_objects')}
-    r=[{k:x[k] for k in ('key','path','source_sha256','roi','group','mouse_id','section_id','field_id')} for x in rows]
-    return hashlib.sha256(json.dumps({'method':m,'rows':sorted(r,key=lambda x:x['key'])},sort_keys=True).encode('utf-8')).hexdigest()
-
-
-def _roi_content_sig(rows, method):
+def _method_sig_dict(method, manifest=None):
     m = {k: method[k] for k in ('roles', 'smooth_um', 'automatic_threshold', 'background_subtraction', 'split_touching_objects')}
+    m.update(core.execution_method_profile(method, manifest, default_legacy=True))
+    return m
+
+
+def _record_matches_execution_method(record, target_profile):
+    """Ensure cached/verified stage records match the requested aggregation mode and mask scope."""
+    target_agg = target_profile.get('volume_aggregation')
+    target_scope = target_profile.get('mask_scope')
+    for entry in record.get('results') or ():
+        if not isinstance(entry, dict):
+            continue
+        stages = entry.get('stages')
+        if not isinstance(stages, dict) or not stages:
+            continue
+        for st in stages.values():
+            if not isinstance(st, dict):
+                continue
+            agg = st.get('aggregation')
+            scope = st.get('mask_scope')
+            pieces = st.get('pieces_before_unify')
+            objs = st.get('objects')
+            if target_agg == core.VOLUME_AGGREGATION:
+                if agg is not None and agg != core.VOLUME_AGGREGATION:
+                    return False
+                if isinstance(pieces, int) and isinstance(objs, int) and pieces != objs:
+                    return False
+                if agg is None and isinstance(pieces, int):
+                    # Legacy Unify workers wrote pieces_before_unify without aggregation='fragment_sum'.
+                    return False
+            elif agg is not None and agg != target_agg:
+                return False
+            if scope is not None and target_scope and scope != target_scope:
+                return False
+    return True
+
+
+def signature(rows, method, manifest=None):
+    m = _method_sig_dict(method, manifest)
+    r = [{k: x[k] for k in ('key', 'path', 'source_sha256', 'roi', 'group', 'mouse_id', 'section_id', 'field_id')} for x in rows]
+    return hashlib.sha256(json.dumps({'method': m, 'rows': sorted(r, key=lambda x: x['key'])}, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def _roi_content_sig(rows, method, manifest=None):
+    m = _method_sig_dict(method, manifest)
     r = [
         {
             'path': str(Path(x['path']).resolve()) if x.get('path') else '',
@@ -37,8 +75,8 @@ def _roi_content_sig(rows, method):
     return hashlib.sha256(json.dumps({'method': m, 'rows': sorted(r, key=lambda x: x['candidate_id'])}, sort_keys=True).encode('utf-8')).hexdigest()
 
 
-def _roi_skip_sig(rows, method):
-    m = {k: method[k] for k in ('roles', 'smooth_um', 'automatic_threshold', 'background_subtraction', 'split_touching_objects')}
+def _roi_skip_sig(rows, method, manifest=None):
+    m = _method_sig_dict(method, manifest)
     r = [
         {
             'path': str(Path(x['path']).resolve()) if x.get('path') else '',
@@ -61,6 +99,7 @@ def existing_field(rows, method, allow_missing_converted=False):
     for path, digest in {(row['path'], row['source_sha256']) for row in rows}:
         if core.sha256(path) != digest:
             raise ValueError('源文件内容与登记指纹不一致，请重新添加：%s' % Path(path).name)
+    target_profile = core.execution_method_profile(method, default_legacy=True)
     target_content = _roi_content_sig(rows, method)
     fallback = None
     for manifest in sorted((core.DATA / 'runs').glob('*/execution_manifest.json'), reverse=True):
@@ -72,7 +111,9 @@ def existing_field(rows, method, allow_missing_converted=False):
             for record_path in manifest.parent.glob('**/field_verified.json'):
                 record = json.loads(record_path.read_text(encoding='utf-8'))
                 old = [x['row'] for x in record['results']]
-                if _roi_content_sig(old, m['method']) != target_content:
+                if _roi_content_sig(old, m['method'], m) != target_content:
+                    continue
+                if not _record_matches_execution_method(record, target_profile):
                     continue
                 if not record.get('saved_parameters_verified') or not record.get('raw_channels_unchanged'):
                     continue
@@ -276,6 +317,7 @@ def find_completed_paths(project, verify_hashes=True, source_errors=None, confli
         by_path[str(Path(f['path']).resolve())] = _roi_skip_sig(fake_rows, method)
     if not by_path:
         return set()
+    target_profile = core.execution_method_profile(method, project, default_legacy=True)
     completed = set()
     wanted_sigs = set(by_path.values())
     candidate_conflicts = {}
@@ -301,8 +343,10 @@ def find_completed_paths(project, verify_hashes=True, source_errors=None, confli
                 old_rows = [x['row'] for x in record.get('results', []) if x.get('row')]
                 if not old_rows:
                     continue
-                sig = _roi_skip_sig(reporting_rows(old_rows, m, saved), m.get('method') or {})
+                sig = _roi_skip_sig(reporting_rows(old_rows, m, saved), m.get('method') or {}, m)
                 if sig not in wanted_sigs:
+                    continue
+                if not _record_matches_execution_method(record, target_profile):
                     continue
                 matched_paths = [p_str for p_str, want_sig in by_path.items() if want_sig == sig]
                 if all(p_str in completed for p_str in matched_paths):
@@ -977,6 +1021,13 @@ def run(manifest_path, ensure_session, live, export_excel=True, stop_event=None,
     path = Path(manifest_path).resolve()
     folder = path.parent
     manifest = json.loads(path.read_text(encoding='utf-8'))
+    exec_profile = core.execution_method_profile(manifest.get('method'), manifest, default_legacy=True)
+    if exec_profile['volume_aggregation'] != core.VOLUME_AGGREGATION or exec_profile['mask_scope'] != core.MASK_SCOPE:
+        raise ValueError(
+            '[E_METHOD_MISMATCH] 该批次执行方法（volume_aggregation=%s, mask_scope=%s）与当前版本（%s, %s）不一致，'
+            '已阻止跨方法续跑或混用，请新建批次重新统计'
+            % (exec_profile['volume_aggregation'], exec_profile['mask_scope'], core.VOLUME_AGGREGATION, core.MASK_SCOPE)
+        )
     state = json.loads((folder / 'batch_state.json').read_text(encoding='utf-8'))
     snapshot = json.loads((folder / 'project_snapshot.json').read_text(encoding='utf-8'))
     source_map = {f['path']: f for f in snapshot['fields']}
@@ -1337,6 +1388,7 @@ def combine(path, state):
     statistical_unit = reporting_unit(report_rows)
     _write_summary_csvs(folder, results, force_create=True, report_rows=report_rows)
 
+    vol_agg, mask_scope, _, _ = core.execution_method_labels(m.get('method'), m, results)
     v = {
         'complete': True,
         'roi_count': len(results),
@@ -1349,6 +1401,8 @@ def combine(path, state):
         'fields': fields,
         'manifest_sha256': core.sha256(path),
         'statistical_unit': statistical_unit,
+        'volume_aggregation': vol_agg,
+        'mask_scope': mask_scope,
         'interpretation': m['method']['interpretation'],
         'batch_format': 'field_queue_v1',
     }

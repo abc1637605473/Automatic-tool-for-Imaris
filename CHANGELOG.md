@@ -10,6 +10,11 @@ All notable changes to **MOAB2 ROI Studio** will be documented in this file.
 - **Multi-Fragment HDF5 Readback Verification**: Updated `engine/inspect_ims.py`, `engine/verify_run.py`, and `completion_recovery.py` to sum per-object Surface volumes inside `.ims` HDF5 outputs and enforce exact `objects == intended['objects']` matching.
 - **Benchmark Validation (`MOAB2_ROI_Tool_Portable`, 94 fields / 136 ROIs)**: End-to-end runtime improved from `128.61 min` (`v0.4.1` Unify) to `41.06 min` (`3.13×` speedup) with `Pearson r > 0.9999997` across all four reconstruction stages and the phagocytic volume ratio.
 
+### Fixed
+- **Execution-Method Isolation (`fragment_sum` + `roi` vs. Legacy `unify` + `full_frame`)**: Recorded `volume_aggregation` and `mask_scope` across `project.json`, frozen execution manifests, stage metadata, `final_verified.json`, `verification_report.json`, and Excel `参数与质控` sheets; included both fields and stage-level object/fragment consistency checks in cache reuse (`existing_field`), skip matching (`find_completed_paths`), resume/repair signatures (`selection_signature`, `manifest_matches_eligible`, `batch_runner.run`), and HDF5 verification (`verify_run`, `completion_recovery`) to block silent cross-method reuse or mixed-method resumption.
+- **16-Bit ImarisXT Ice Wire Preservation**: Preserved signed `int16` bit patterns in NumPy-vectorized `_apply_mask_slice()` for `eTypeUInt16` volumes (covering `32767`, `32768/-32768`, and `65535/-1`) so `SetDataSubVolumeAs1DArrayShorts` never fails Ice `sequence<short>` marshaling.
+- **Strict Derived Mask Channel Verification**: Enforced mandatory presence, exact name matching, and 3D level-0 dataset dimensions (`>= Z×Y×X`, compatible with Imaris block padding) for derived mask channels in both `verify_run.py` and `completion_recovery.py`.
+
 ## [0.4.1] - 2026-11-26 (Updated 2026-11-27)
 
 ### Fixed (2026-11-27)

@@ -259,7 +259,8 @@ def _apply_mask_slice(raw_z, mv_z, kind):
             raw_arr = np.frombuffer(_as_bytes(raw_z), dtype=np.uint8)
             return np.where(mv_arr != 0, raw_arr, 0).astype(np.uint8, copy=False).tobytes()
         if kind == 'eTypeUInt16':
-            raw_arr = np.asarray(raw_z, dtype=np.uint16)
+            # ImarisXT represents UInt16 voxel bits as signed Ice shorts on the wire.
+            raw_arr = np.asarray(raw_z, dtype=np.int16)
             return np.where(mv_arr != 0, raw_arr, 0).tolist()
         if kind == 'eTypeFloat':
             raw_arr = np.asarray(raw_z, dtype=np.float32)
@@ -490,8 +491,15 @@ def main():
             return
 
         signature = hashlib.sha256(path.read_bytes()).hexdigest()
-        roles = manifest['method']['roles']
-        smooth = manifest['method']['smooth_um']
+        method = manifest.get('method') or {}
+        vol_agg = method.get('volume_aggregation') or manifest.get('volume_aggregation')
+        mask_scope = method.get('mask_scope') or manifest.get('mask_scope')
+        if vol_agg is not None and vol_agg != 'fragment_sum':
+            raise ValueError('[E_XT_METHOD_MISMATCH] 当前工作进程仅支持 fragment_sum，不兼容执行清单：%r' % (vol_agg,))
+        if mask_scope is not None and mask_scope != 'roi':
+            raise ValueError('[E_XT_METHOD_MISMATCH] 当前工作进程仅支持 roi 局部掩膜，不兼容执行清单：%r' % (mask_scope,))
+        roles = method['roles']
+        smooth = method['smooth_um']
         groups = {}
         for r in manifest['approved']:
             groups.setdefault(r['path'], []).append(r)
@@ -538,6 +546,7 @@ def main():
                             smooth_um=smooth,
                             pieces_before_unify=pieces,
                             aggregation='fragment_sum',
+                            mask_scope='roi',
                         )
                         stages[stage] = value
                         names[stage] = name

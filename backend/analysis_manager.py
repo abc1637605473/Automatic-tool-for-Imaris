@@ -216,6 +216,7 @@ def selection_signature(project, include_global_z=True):
         k: project['method'][k]
         for k in ('roles', 'smooth_um', 'automatic_threshold', 'background_subtraction', 'split_touching_objects')
     }
+    method.update(core.execution_method_profile(project.get('method'), project, default_legacy=True))
     selected = []
     for f in project['fields']:
         kept = [{'id': r['id'], 'roi': r['roi']} for r in f['rois'] if r['decision'] == 'keep']
@@ -273,6 +274,9 @@ def manifest_matches_eligible(project, manifest_path, allow_skipped=True):
     manifest, err = _read_json_safe(manifest_path, expect_dict=True)
     if err or not isinstance(manifest.get('approved'), list):
         return False
+    if isinstance(manifest.get('method'), dict) or 'volume_aggregation' in manifest or 'mask_scope' in manifest:
+        if core.execution_method_profile(manifest.get('method'), manifest, default_legacy=True) != core.execution_method_profile(project.get('method'), project, default_legacy=True):
+            return False
     try:
         keys = [r['key'] for r in manifest['approved']]
     except (KeyError, TypeError):

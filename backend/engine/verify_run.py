@@ -110,13 +110,14 @@ def _expected_stage_spec(manifest, row, roi_index):
     }
 
 
-def _read_channel_names(ims_path):
-    """Read 1-based channel display names stored in DataSetInfo/Channel * attributes."""
+def _read_channel_layout(ims_path):
+    """Read 1-based channel names and level-0 data shapes without loading voxels."""
     names = {}
+    shapes = {}
     with h5py.File(ims_path, 'r') as f:
         info = f.get('DataSetInfo')
         if info is None:
-            return names
+            return names, shapes
         for key in info.keys():
             if not key.startswith('Channel '):
                 continue
@@ -137,13 +138,35 @@ def _read_channel_names(ims_path):
             else:
                 val = str(raw).rstrip('\x00')
             names[idx] = val
-    return names
+            dataset = f.get('DataSet/ResolutionLevel 0/TimePoint 0/Channel %d/Data' % (idx - 1))
+            if isinstance(dataset, h5py.Dataset):
+                shapes[idx] = dataset.shape
+    return names, shapes
+
+
+def _verify_mask_channel(spec, names, shapes, size_xyz):
+    expected = spec['mask_name']
+    if expected is None:
+        return
+    channel = spec['source_channel']
+    if names.get(channel) != expected:
+        raise ValueError('[E_VERIFY_MASK_CHANNEL] 掩膜通道 %d 缺少预期名称 %s（实际：%r）'
+                         % (channel, expected, names.get(channel)))
+    shape = shapes.get(channel)
+    # Imaris pads the storage blocks, so the saved array may extend past the logical dimensions.
+    expected_zyx = tuple(reversed(size_xyz))
+    if shape is None or len(shape) != 3 or any(actual < needed for actual, needed in zip(shape, expected_zyx)):
+        raise ValueError('[E_VERIFY_MASK_CHANNEL] 掩膜通道 %d 数据缺失或尺寸不足（预期至少 %s，实际 %s）'
+                         % (channel, expected_zyx, shape))
 
 
 def verify(path, allow_incomplete=False, update_latest=True):
     path = Path(path).resolve()
     out = path.parent
     manifest = json.loads(path.read_text(encoding='utf-8'))
+    m_method = manifest.get('method') or {}
+    expected_agg = m_method.get('volume_aggregation') or m_method.get('aggregation_mode') or manifest.get('volume_aggregation')
+    expected_scope = m_method.get('mask_scope') or manifest.get('mask_scope')
     digest = core.sha256(path)
     all_results = []
     fields = []
@@ -167,7 +190,7 @@ def verify(path, allow_incomplete=False, update_latest=True):
         final_resolved = final.resolve()
         metadata = read_surfaces(final)
         by = {s['name']: s for s in metadata}
-        ch_names = _read_channel_names(final)
+        ch_names, ch_shapes = _read_channel_layout(final)
         for r in record['results']:
             row = r.get('row')
             if not isinstance(row, dict) or row.get('key') not in field_roi_indices:
@@ -245,9 +268,7 @@ def verify(path, allow_incomplete=False, update_latest=True):
                     raise ValueError('[E_VERIFY_ROI] 保存的 Surface ROI 与选区不一致：' + name)
                 if intended.get('source_channel') != spec['source_channel'] or s['source_channel_1based'] != spec['source_channel']:
                     raise ValueError('[E_VERIFY_CHANNEL] 保存的建面来源通道不一致：' + name)
-                if spec['mask_name'] and spec['source_channel'] in ch_names:
-                    if ch_names[spec['source_channel']] != spec['mask_name']:
-                        raise ValueError('[E_VERIFY_CHANNEL] 掩膜通道名称与阶段契约不一致：' + name)
+                _verify_mask_channel(spec, ch_names, ch_shapes, (x, y, z))
                 if (
                     s['automatic_threshold']
                     or s['background_subtraction']
@@ -272,6 +293,19 @@ def verify(path, allow_incomplete=False, update_latest=True):
                     raise ValueError('[E_VERIFY_SMOOTH_OFF] 保存的 Surface 未开启平滑：' + name)
                 if not isinstance(s.get('objects'), int) or s['objects'] < 0 or s['objects'] != intended['objects']:
                     raise ValueError('[E_VERIFY_OBJECT_COUNT] 保存的 Surface 对象数与核验记录不一致：' + name)
+                if expected_agg == core.VOLUME_AGGREGATION:
+                    st_agg = intended.get('aggregation')
+                    if st_agg is not None and st_agg != core.VOLUME_AGGREGATION:
+                        raise ValueError('[E_VERIFY_METHOD_MISMATCH] 阶段体积聚合方式与执行清单不一致：%s (%r)' % (name, st_agg))
+                    pieces = intended.get('pieces_before_unify')
+                    if isinstance(pieces, int) and pieces != s['objects']:
+                        raise ValueError('[E_VERIFY_METHOD_MISMATCH] 碎片求和模式对象数与建面碎片数不一致（疑似旧 Unify 结果）：%s (%d != %d)' % (name, pieces, s['objects']))
+                    if st_agg is None and isinstance(pieces, int):
+                        raise ValueError('[E_VERIFY_METHOD_MISMATCH] 阶段缺少 fragment_sum 聚合标记（疑似旧 Unify 结果）：' + name)
+                elif expected_agg is not None and intended.get('aggregation') not in (None, expected_agg):
+                    raise ValueError('[E_VERIFY_METHOD_MISMATCH] 阶段体积聚合方式与执行清单不一致：' + name)
+                if expected_scope is not None and intended.get('mask_scope') not in (None, expected_scope):
+                    raise ValueError('[E_VERIFY_METHOD_MISMATCH] 阶段掩膜范围与执行清单不一致：' + name)
                 if not math.isclose(s.get('saved_volume_sum', 0), intended['volume_um3'], rel_tol=1e-6, abs_tol=1e-6):
                     raise ValueError('[E_VERIFY_VOLUME] HDF5 回读体积与 Imaris API 读数不一致：' + name)
             eng_v = float(r['stages']['engulfed']['volume_um3'])
@@ -322,6 +356,7 @@ def verify(path, allow_incomplete=False, update_latest=True):
     statistical_unit = manifest.get('statistical_unit') or reporting_unit(report_rows)
     _write_summary_csvs(out, all_results, force_create=True, report_rows=report_rows, statistical_unit=statistical_unit)
 
+    vol_agg, mask_scope, _, _ = core.execution_method_labels(manifest.get('method'), manifest, all_results)
     verification = {
         'complete': True,
         'roi_count': len(all_results),
@@ -334,6 +369,8 @@ def verify(path, allow_incomplete=False, update_latest=True):
         'manifest_sha256': digest,
         'fields': fields,
         'statistical_unit': statistical_unit,
+        'volume_aggregation': vol_agg,
+        'mask_scope': mask_scope,
         'interpretation': manifest['method']['interpretation'],
     }
     core.atomic_json(out / 'final_verified.json', verification)
