@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software in your research, please cite it using the metadata below."
+type: software
+title: "MOAB2 ROI Studio"
+abstract: "A local 3D confocal ROI curation and calibration-free Imaris 10.1 (ImarisXT) batch quantification workbench for 3-channel chained-mask phagocytosis analysis, with independent HDF5 readback verification and hierarchical Excel/CSV reporting."
+authors:
+  - name: "MOAB2 ROI Studio Contributors"
+version: "0.5.1"
+date-released: "2026-11-28"
+license: MIT
+repository-code: "https://github.com/abc1637605473/Automatic-tool-for-Imaris"
+keywords:
+  - imaris
+  - imarisxt
+  - confocal-microscopy
+  - bioimage-analysis
+  - microglia
+  - phagocytosis
+  - 3d-roi
+  - hdf5
